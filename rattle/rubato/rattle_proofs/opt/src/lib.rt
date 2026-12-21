@@ -1,0 +1,3799 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Roofline-optimized proved `#![total]` mechanized AVX2 `f32x8` / `f64x4` SIMD kernels
+//! for `HEnquist/rubato` v5.1.1 with strict `0 ULP` IEEE-754 parity vs `rubato_base` and
+//! the Stage 2 pure-Rust port:
+//!
+//! 1. **Fused Register-Only Sinc Combine + Multi-Channel Dot Product (`f32x8` & `f64x4`)**:
+//!    Eliminates 5 memory passes over `combined[257]` on the 97.7% common `shift == 0` path
+//!    and fuses both stereo channels into one 4-accumulator AVX2 FMA loop per frame with
+//!    zero inner bounds checks (`all_lt` + `fetch_pos`) and zero stack spills.
+//! 2. **4-Frame (`f64x4`) / 8-Frame (`f32x8`) Vectorized Polynomial Interpolation**:
+//!    Computes 4 or 8 Cubic/Quintic Horner polynomials in parallel with interleaved SIMD stores.
+//! 3. **AVX2 Split-Complex Mixed-Radix FFT (radices 2, 3, 4, 5, 7) + Unpack/Pack/SpecMul/OLA**:
+//!    Contiguous `f64x4`/`f32x8` butterflies across `k` (and across `t` when `m == 1`),
+//!    branchless `k == 0` separation, and branchless IEEE-754 `-0.0` canonicalization (`+ 0.0`).
+
+use core::simd::num::StdFloat;
+use core::simd::prelude::*;
+use dsp_core::cmul32;
+use rubato_base::{
+    add32, add64, all_lt, fetch_pos, fma32, fma64, mul32, mul64, neg32, neg64,
+    poly_cubic_scalar_f32, poly_cubic_scalar_f64, poly_quintic_scalar_f64, sinc_interp_cubic_f32,
+    sinc_interp_cubic_f64, sub32, sub64,
+};
+
+// ============================================================================
+// Proved AVX2 SIMD Primitives (`f32x8` & `f64x4`)
+// ============================================================================
+
+#[inline(always)]
+fn write_stereo_f32(out: &mut [f32], idx: usize, r0: f32, r1: f32)
+    requires { idx + 2 ≤ length out.old }
+    ensures { length out.new ≡ length out.old }
+{
+    out[idx] = r0;
+    out[idx + 1] = r1;
+}
+
+#[inline(always)]
+fn write_stereo_f64(out: &mut [f64], idx: usize, r0: f64, r1: f64)
+    requires { idx + 2 ≤ length out.old }
+    ensures { length out.new ≡ length out.old }
+{
+    out[idx] = r0;
+    out[idx + 1] = r1;
+}
+
+#[inline(always)]
+fn write_r5_f64(
+    dst_re: &mut [f64],
+    dst_im: &mut [f64],
+    o0: usize,
+    m: usize,
+    y0r: f64, y0i: f64,
+    y1r: f64, y1i: f64,
+    y2r: f64, y2i: f64,
+    y3r: f64, y3i: f64,
+    y4r: f64, y4i: f64,
+)
+    requires { (o0 + 4 * m < length dst_re.old) × (o0 + 4 * m < length dst_im.old) }
+    ensures { (length dst_re.new ≡ length dst_re.old) × (length dst_im.new ≡ length dst_im.old) }
+{
+    dst_re[o0] = y0r;
+    dst_im[o0] = y0i;
+    dst_re[o0 + m] = y1r;
+    dst_im[o0 + m] = y1i;
+    dst_re[o0 + 2 * m] = y2r;
+    dst_im[o0 + 2 * m] = y2i;
+    dst_re[o0 + 3 * m] = y3r;
+    dst_im[o0 + 3 * m] = y3i;
+    dst_re[o0 + 4 * m] = y4r;
+    dst_im[o0 + 4 * m] = y4i;
+}
+
+#[inline(always)]
+fn write_r7_f64(
+    dst_re: &mut [f64],
+    dst_im: &mut [f64],
+    o0: usize,
+    m: usize,
+    y0r: f64, y0i: f64,
+    y1r: f64, y1i: f64,
+    y2r: f64, y2i: f64,
+    y3r: f64, y3i: f64,
+    y4r: f64, y4i: f64,
+    y5r: f64, y5i: f64,
+    y6r: f64, y6i: f64,
+)
+    requires { (o0 + 6 * m < length dst_re.old) × (o0 + 6 * m < length dst_im.old) }
+    ensures { (length dst_re.new ≡ length dst_re.old) × (length dst_im.new ≡ length dst_im.old) }
+{
+    dst_re[o0] = y0r;
+    dst_im[o0] = y0i;
+    dst_re[o0 + m] = y1r;
+    dst_im[o0 + m] = y1i;
+    dst_re[o0 + 2 * m] = y2r;
+    dst_im[o0 + 2 * m] = y2i;
+    dst_re[o0 + 3 * m] = y3r;
+    dst_im[o0 + 3 * m] = y3i;
+    dst_re[o0 + 4 * m] = y4r;
+    dst_im[o0 + 4 * m] = y4i;
+    dst_re[o0 + 5 * m] = y5r;
+    dst_im[o0 + 5 * m] = y5i;
+    dst_re[o0 + 6 * m] = y6r;
+    dst_im[o0 + 6 * m] = y6i;
+}
+
+#[inline(always)]
+fn write_r5_f32(
+    dst_re: &mut [f32],
+    dst_im: &mut [f32],
+    o0: usize,
+    m: usize,
+    y0r: f32, y0i: f32,
+    y1r: f32, y1i: f32,
+    y2r: f32, y2i: f32,
+    y3r: f32, y3i: f32,
+    y4r: f32, y4i: f32,
+)
+    requires { (o0 + 4 * m < length dst_re.old) × (o0 + 4 * m < length dst_im.old) }
+    ensures { (length dst_re.new ≡ length dst_re.old) × (length dst_im.new ≡ length dst_im.old) }
+{
+    dst_re[o0] = y0r;
+    dst_im[o0] = y0i;
+    dst_re[o0 + m] = y1r;
+    dst_im[o0 + m] = y1i;
+    dst_re[o0 + 2 * m] = y2r;
+    dst_im[o0 + 2 * m] = y2i;
+    dst_re[o0 + 3 * m] = y3r;
+    dst_im[o0 + 3 * m] = y3i;
+    dst_re[o0 + 4 * m] = y4r;
+    dst_im[o0 + 4 * m] = y4i;
+}
+
+#[inline(always)]
+fn write_r7_f32(
+    dst_re: &mut [f32],
+    dst_im: &mut [f32],
+    o0: usize,
+    m: usize,
+    y0r: f32, y0i: f32,
+    y1r: f32, y1i: f32,
+    y2r: f32, y2i: f32,
+    y3r: f32, y3i: f32,
+    y4r: f32, y4i: f32,
+    y5r: f32, y5i: f32,
+    y6r: f32, y6i: f32,
+)
+    requires { (o0 + 6 * m < length dst_re.old) × (o0 + 6 * m < length dst_im.old) }
+    ensures { (length dst_re.new ≡ length dst_re.old) × (length dst_im.new ≡ length dst_im.old) }
+{
+    dst_re[o0] = y0r;
+    dst_im[o0] = y0i;
+    dst_re[o0 + m] = y1r;
+    dst_im[o0 + m] = y1i;
+    dst_re[o0 + 2 * m] = y2r;
+    dst_im[o0 + 2 * m] = y2i;
+    dst_re[o0 + 3 * m] = y3r;
+    dst_im[o0 + 3 * m] = y3i;
+    dst_re[o0 + 4 * m] = y4r;
+    dst_im[o0 + 4 * m] = y4i;
+    dst_re[o0 + 5 * m] = y5r;
+    dst_im[o0 + 5 * m] = y5i;
+    dst_re[o0 + 6 * m] = y6r;
+    dst_im[o0 + 6 * m] = y6i;
+}
+
+#[inline(always)]
+fn load_f32x8(s: &[f32], off: usize) -> f32x8
+    requires { off + 8 ≤ length s.now }
+{
+    unsafe { f32x8::from_slice_unchecked(s.split_at(off).1) }
+}
+
+#[inline(always)]
+fn store_f32x8(s: &mut [f32], off: usize, v: f32x8)
+    requires { off + 8 ≤ length s.old }
+    ensures { length s.new ≡ length s.old }
+{
+    unsafe { v.copy_to_slice_unchecked(s.split_at_mut(off).1) };
+}
+
+#[inline(always)]
+fn load_f64x4(s: &[f64], off: usize) -> f64x4
+    requires { off + 4 ≤ length s.now }
+{
+    unsafe { f64x4::from_slice_unchecked(s.split_at(off).1) }
+}
+
+#[inline(always)]
+fn store_f64x4(s: &mut [f64], off: usize, v: f64x4)
+    requires { off + 4 ≤ length s.old }
+    ensures { length s.new ≡ length s.old }
+{
+    unsafe { v.copy_to_slice_unchecked(s.split_at_mut(off).1) };
+}
+
+/// Proved 8-wide IEEE-754 `binary32` FMA (`a * b + c`, rounded once).
+#[inline(always)]
+pub fn fma_f32x8(a: f32x8, b: f32x8, c: f32x8) -> f32x8
+    ensures {
+        (l : ℕ) → l < 8 →
+            specs.clane_f32 result l
+            ≡ specs.fma32_spec (specs.lane_f32 a l) (specs.lane_f32 b l) (specs.lane_f32 c l)
+    }
+{
+    a.mul_add(b, c)
+}
+
+/// Proved 4-wide IEEE-754 `binary64` FMA (`a * b + c`, rounded once).
+#[inline(always)]
+pub fn fma_f64x4(a: f64x4, b: f64x4, c: f64x4) -> f64x4
+    ensures {
+        (l : ℕ) → l < 4 →
+            specs.clane_f64 result l
+            ≡ specs.fma64_spec (specs.lane_f64 a l) (specs.lane_f64 b l) (specs.lane_f64 c l)
+    }
+{
+    a.mul_add(b, c)
+}
+
+/// Proved 4-wide IEEE-754 `binary64` complex multiply real part (`ar * br - ai * bi`).
+#[inline(always)]
+pub fn cmul_re_f64x4(ar: f64x4, ai: f64x4, br: f64x4, bi: f64x4) -> f64x4
+    ensures {
+        (l : ℕ) → l < 4 →
+            specs.clane_f64 result l
+            ≡ specs.cmul_re64_spec
+                (specs.lane_f64 ar l) (specs.lane_f64 ai l)
+                (specs.lane_f64 br l) (specs.lane_f64 bi l)
+    }
+{
+    let p1 = ar * br;
+    let p2 = ai * bi;
+    p1 - p2
+}
+
+/// Proved 4-wide IEEE-754 `binary64` complex multiply imaginary part (`ar * bi + ai * br`).
+#[inline(always)]
+pub fn cmul_im_f64x4(ar: f64x4, ai: f64x4, br: f64x4, bi: f64x4) -> f64x4
+    ensures {
+        (l : ℕ) → l < 4 →
+            specs.clane_f64 result l
+            ≡ specs.cmul_im64_spec
+                (specs.lane_f64 ar l) (specs.lane_f64 ai l)
+                (specs.lane_f64 br l) (specs.lane_f64 bi l)
+    }
+{
+    let p1 = ar * bi;
+    let p2 = ai * br;
+    p1 + p2
+}
+
+/// Proved 8-wide IEEE-754 `binary32` complex multiply real part.
+#[inline(always)]
+pub fn cmul_re_f32x8(ar: f32x8, ai: f32x8, br: f32x8, bi: f32x8) -> f32x8
+    ensures {
+        (l : ℕ) → l < 8 →
+            specs.clane_f32 result l
+            ≡ specs.cmul_re32_spec
+                (specs.lane_f32 ar l) (specs.lane_f32 ai l)
+                (specs.lane_f32 br l) (specs.lane_f32 bi l)
+    }
+{
+    let p1 = ar * br;
+    let p2 = ai * bi;
+    p1 - p2
+}
+
+/// Proved 8-wide IEEE-754 `binary32` complex multiply imaginary part.
+#[inline(always)]
+pub fn cmul_im_f32x8(ar: f32x8, ai: f32x8, br: f32x8, bi: f32x8) -> f32x8
+    ensures {
+        (l : ℕ) → l < 8 →
+            specs.clane_f32 result l
+            ≡ specs.cmul_im32_spec
+                (specs.lane_f32 ar l) (specs.lane_f32 ai l)
+                (specs.lane_f32 br l) (specs.lane_f32 bi l)
+    }
+{
+    let p1 = ar * bi;
+    let p2 = ai * br;
+    p1 + p2
+}
+
+/// Proved 4-wide IEEE-754 `binary64` overlap-add with branchless `-0.0` canonicalization.
+#[inline(always)]
+pub fn ola_canon_f64x4(ob: f64x4, ov: f64x4, z: f64x4) -> f64x4
+    ensures {
+        (l : ℕ) → l < 4 →
+            specs.clane_f64 result l
+            ≡ specs.ola_canon64_spec (specs.lane_f64 ob l) (specs.lane_f64 ov l) (specs.lane_f64 z l)
+    }
+{
+    let s = ob + ov;
+    s + z
+}
+
+/// Proved 8-wide IEEE-754 `binary32` overlap-add with branchless `-0.0` canonicalization.
+#[inline(always)]
+pub fn ola_canon_f32x8(ob: f32x8, ov: f32x8, z: f32x8) -> f32x8
+    ensures {
+        (l : ℕ) → l < 8 →
+            specs.clane_f32 result l
+            ≡ specs.ola_canon32_spec (specs.lane_f32 ob l) (specs.lane_f32 ov l) (specs.lane_f32 z l)
+    }
+{
+    let s = ob + ov;
+    s + z
+}
+
+#[inline(always)]
+fn hsum_avx_f32x8(acc0: f32x8, acc1: f32x8, acc2: f32x8, acc3: f32x8) -> f32 {
+    let a = ((acc0 + acc1) + (acc2 + acc3)).to_array();
+    let l0 = add32(a[4], a[0]);
+    let l1 = add32(a[5], a[1]);
+    let l2 = add32(a[6], a[2]);
+    let l3 = add32(a[7], a[3]);
+    add32(add32(l0, l1), add32(l2, l3))
+}
+
+#[inline(always)]
+fn hsum_avx_f64x4(acc0: f64x4, acc1: f64x4, acc2: f64x4, acc3: f64x4) -> f64 {
+    let a = ((acc0 + acc1) + (acc2 + acc3)).to_array();
+    add64(add64(a[2], a[0]), add64(a[3], a[1]))
+}
+
+#[inline(always)]
+fn rev_f64x4(v: f64x4) -> f64x4 {
+    let a = v.to_array();
+    f64x4::from_array([a[3], a[2], a[1], a[0]])
+}
+
+#[inline(always)]
+fn rev_f32x8(v: f32x8) -> f32x8 {
+    let a = v.to_array();
+    f32x8::from_array([a[7], a[6], a[5], a[4], a[3], a[2], a[1], a[0]])
+}
+
+// ============================================================================
+// 1. AVX2 FMA Sinc Dot Product & Scaled Accumulate (0 ULP exact)
+// ============================================================================
+
+#[inline(always)]
+fn dot_avx_f32_slice(wave_cut: &[f32], sinc: &[f32], len: usize) -> f32
+    requires bounds {
+        (len % 8 ≡ 0)
+        × (len ≤ length wave_cut.now)
+        × (len ≤ length sinc.now)
+    }
+{
+    let mut acc0 = f32x8::splat(0.0_f32);
+    let mut acc1 = f32x8::splat(0.0_f32);
+    let mut acc2 = f32x8::splat(0.0_f32);
+    let mut acc3 = f32x8::splat(0.0_f32);
+    let mut idx: usize = 0;
+
+    'blk32: while idx + 32 <= len {
+        acc0 = fma_f32x8(load_f32x8(wave_cut, idx), load_f32x8(sinc, idx), acc0);
+        acc1 = fma_f32x8(load_f32x8(wave_cut, idx + 8), load_f32x8(sinc, idx + 8), acc1);
+        acc2 = fma_f32x8(load_f32x8(wave_cut, idx + 16), load_f32x8(sinc, idx + 16), acc2);
+        acc3 = fma_f32x8(load_f32x8(wave_cut, idx + 24), load_f32x8(sinc, idx + 24), acc3);
+        idx += 32;
+    }
+
+    'blk8: while idx + 8 <= len {
+        acc0 = fma_f32x8(load_f32x8(wave_cut, idx), load_f32x8(sinc, idx), acc0);
+        idx += 8;
+    }
+
+    hsum_avx_f32x8(acc0, acc1, acc2, acc3)
+}
+
+#[inline(always)]
+fn dot_avx_f64_slice(wave_cut: &[f64], sinc: &[f64], len: usize) -> f64
+    requires bounds {
+        (len % 8 ≡ 0)
+        × (len ≤ length wave_cut.now)
+        × (len ≤ length sinc.now)
+    }
+{
+    let mut acc0 = f64x4::splat(0.0_f64);
+    let mut acc1 = f64x4::splat(0.0_f64);
+    let mut acc2 = f64x4::splat(0.0_f64);
+    let mut acc3 = f64x4::splat(0.0_f64);
+    let mut idx: usize = 0;
+
+    'blk16: while idx + 16 <= len {
+        acc0 = fma_f64x4(load_f64x4(wave_cut, idx), load_f64x4(sinc, idx), acc0);
+        acc1 = fma_f64x4(load_f64x4(wave_cut, idx + 4), load_f64x4(sinc, idx + 4), acc1);
+        acc2 = fma_f64x4(load_f64x4(wave_cut, idx + 8), load_f64x4(sinc, idx + 8), acc2);
+        acc3 = fma_f64x4(load_f64x4(wave_cut, idx + 12), load_f64x4(sinc, idx + 12), acc3);
+        idx += 16;
+    }
+
+    'blk4: while idx + 4 <= len {
+        acc0 = fma_f64x4(load_f64x4(wave_cut, idx), load_f64x4(sinc, idx), acc0);
+        idx += 4;
+    }
+
+    hsum_avx_f64x4(acc0, acc1, acc2, acc3)
+}
+
+#[inline(never)]
+pub fn opt_sinc_dot_f32(wave: &[f32], index: usize, sinc: &[f32]) -> f32
+    requires bounds {
+        (length sinc.now % 8 ≡ 0)
+        × (index + length sinc.now ≤ length wave.now)
+    }
+{
+    let len = sinc.len();
+    dot_avx_f32_slice(wave.split_at(index).1, sinc, len)
+}
+
+#[inline(never)]
+pub fn opt_sinc_dot_f64(wave: &[f64], index: usize, sinc: &[f64]) -> f64
+    requires bounds {
+        (length sinc.now % 8 ≡ 0)
+        × (index + length sinc.now ≤ length wave.now)
+    }
+{
+    let len = sinc.len();
+    dot_avx_f64_slice(wave.split_at(index).1, sinc, len)
+}
+
+#[inline(never)]
+pub fn opt_sinc_accum_scaled_f32(out: &mut [f32], scale: f32, input: &[f32])
+    requires bounds {
+        (length input.now % 8 ≡ 0)
+        × (length input.now ≤ length out.old)
+    }
+    ensures kept { length out.new ≡ length out.old }
+{
+    let len = input.len();
+    let sv = f32x8::splat(scale);
+    let mut idx: usize = 0;
+    'blk32: while idx + 32 <= len {
+        let y0 = fma_f32x8(sv, load_f32x8(input, idx), load_f32x8(out, idx));
+        let y1 = fma_f32x8(sv, load_f32x8(input, idx + 8), load_f32x8(out, idx + 8));
+        let y2 = fma_f32x8(sv, load_f32x8(input, idx + 16), load_f32x8(out, idx + 16));
+        let y3 = fma_f32x8(sv, load_f32x8(input, idx + 24), load_f32x8(out, idx + 24));
+        store_f32x8(out, idx, y0);
+        store_f32x8(out, idx + 8, y1);
+        store_f32x8(out, idx + 16, y2);
+        store_f32x8(out, idx + 24, y3);
+        idx += 32;
+    }
+    'blk8: while idx + 8 <= len {
+        let y0 = fma_f32x8(sv, load_f32x8(input, idx), load_f32x8(out, idx));
+        store_f32x8(out, idx, y0);
+        idx += 8;
+    }
+}
+
+#[inline(never)]
+pub fn opt_sinc_accum_scaled_f64(out: &mut [f64], scale: f64, input: &[f64])
+    requires bounds {
+        (length input.now % 8 ≡ 0)
+        × (length input.now ≤ length out.old)
+    }
+    ensures kept { length out.new ≡ length out.old }
+{
+    let len = input.len();
+    let sv = f64x4::splat(scale);
+    let mut idx: usize = 0;
+    'blk16: while idx + 16 <= len {
+        let y0 = fma_f64x4(sv, load_f64x4(input, idx), load_f64x4(out, idx));
+        let y1 = fma_f64x4(sv, load_f64x4(input, idx + 4), load_f64x4(out, idx + 4));
+        let y2 = fma_f64x4(sv, load_f64x4(input, idx + 8), load_f64x4(out, idx + 8));
+        let y3 = fma_f64x4(sv, load_f64x4(input, idx + 12), load_f64x4(out, idx + 12));
+        store_f64x4(out, idx, y0);
+        store_f64x4(out, idx + 4, y1);
+        store_f64x4(out, idx + 8, y2);
+        store_f64x4(out, idx + 12, y3);
+        idx += 16;
+    }
+    'blk4: while idx + 4 <= len {
+        let y0 = fma_f64x4(sv, load_f64x4(input, idx), load_f64x4(out, idx));
+        store_f64x4(out, idx, y0);
+        idx += 4;
+    }
+}
+
+// ============================================================================
+// 2. Fused Register-Only Block Sinc Kernels (Cubic 2ch, Cubic 1ch, Linear 2ch)
+// ============================================================================
+
+/// Fused 4-row sinc combination + 2-channel dot product completely in YMM registers (`f32x8`).
+/// Exact `0 ULP` parity with `make_combined_sinc` + 2x `dot_avx_f32_dyn`.
+#[inline(never)]
+fn fused_sinc_cubic_2ch_f32(
+    w0_s: &[f32],
+    w1_s: &[f32],
+    s0: &[f32],
+    s1: &[f32],
+    s2: &[f32],
+    s3: &[f32],
+    wt0: f32,
+    wt1: f32,
+    wt2: f32,
+    wt3: f32,
+    len: usize,
+) -> (f32, f32)
+    requires bounds {
+        (len % 8 ≡ 0)
+        × (len + 1 ≤ length w0_s.now)
+        × (len + 1 ≤ length w1_s.now)
+        × (len ≤ length s0.now)
+        × (len ≤ length s1.now)
+        × (len ≤ length s2.now)
+        × (len ≤ length s3.now)
+    }
+{
+    let vw0 = f32x8::splat(wt0);
+    let vw1 = f32x8::splat(wt1);
+    let vw2 = f32x8::splat(wt2);
+    let vw3 = f32x8::splat(wt3);
+    let vz = f32x8::splat(0.0_f32);
+
+    let mut a0_0 = vz;
+    let mut a0_1 = vz;
+    let mut a0_2 = vz;
+    let mut a0_3 = vz;
+    let mut a1_0 = vz;
+    let mut a1_1 = vz;
+    let mut a1_2 = vz;
+    let mut a1_3 = vz;
+
+    let mut idx: usize = 0;
+    'blk32: while idx + 32 <= len {
+        let c0 = fma_f32x8(
+            vw3,
+            load_f32x8(s3, idx),
+            fma_f32x8(
+                vw2,
+                load_f32x8(s2, idx),
+                fma_f32x8(vw1, load_f32x8(s1, idx), fma_f32x8(vw0, load_f32x8(s0, idx), vz)),
+            ),
+        );
+        a0_0 = fma_f32x8(load_f32x8(w0_s, idx), c0, a0_0);
+        a1_0 = fma_f32x8(load_f32x8(w1_s, idx), c0, a1_0);
+
+        let k1 = idx + 8;
+        let c1 = fma_f32x8(
+            vw3,
+            load_f32x8(s3, k1),
+            fma_f32x8(
+                vw2,
+                load_f32x8(s2, k1),
+                fma_f32x8(vw1, load_f32x8(s1, k1), fma_f32x8(vw0, load_f32x8(s0, k1), vz)),
+            ),
+        );
+        a0_1 = fma_f32x8(load_f32x8(w0_s, k1), c1, a0_1);
+        a1_1 = fma_f32x8(load_f32x8(w1_s, k1), c1, a1_1);
+
+        let k2 = idx + 16;
+        let c2 = fma_f32x8(
+            vw3,
+            load_f32x8(s3, k2),
+            fma_f32x8(
+                vw2,
+                load_f32x8(s2, k2),
+                fma_f32x8(vw1, load_f32x8(s1, k2), fma_f32x8(vw0, load_f32x8(s0, k2), vz)),
+            ),
+        );
+        a0_2 = fma_f32x8(load_f32x8(w0_s, k2), c2, a0_2);
+        a1_2 = fma_f32x8(load_f32x8(w1_s, k2), c2, a1_2);
+
+        let k3 = idx + 24;
+        let c3 = fma_f32x8(
+            vw3,
+            load_f32x8(s3, k3),
+            fma_f32x8(
+                vw2,
+                load_f32x8(s2, k3),
+                fma_f32x8(vw1, load_f32x8(s1, k3), fma_f32x8(vw0, load_f32x8(s0, k3), vz)),
+            ),
+        );
+        a0_3 = fma_f32x8(load_f32x8(w0_s, k3), c3, a0_3);
+        a1_3 = fma_f32x8(load_f32x8(w1_s, k3), c3, a1_3);
+
+        idx += 32;
+    }
+
+    'blk8: while idx + 8 <= len {
+        let c0 = fma_f32x8(
+            vw3,
+            load_f32x8(s3, idx),
+            fma_f32x8(
+                vw2,
+                load_f32x8(s2, idx),
+                fma_f32x8(vw1, load_f32x8(s1, idx), fma_f32x8(vw0, load_f32x8(s0, idx), vz)),
+            ),
+        );
+        a0_0 = fma_f32x8(load_f32x8(w0_s, idx), c0, a0_0);
+        a1_0 = fma_f32x8(load_f32x8(w1_s, idx), c0, a1_0);
+        idx += 8;
+    }
+
+    let r0 = add32(hsum_avx_f32x8(a0_0, a0_1, a0_2, a0_3), mul32(0.0_f32, w0_s[len]));
+    let r1 = add32(hsum_avx_f32x8(a1_0, a1_1, a1_2, a1_3), mul32(0.0_f32, w1_s[len]));
+    (r0, r1)
+}
+
+/// Fused 4-row sinc combination + 2-channel dot product completely in YMM registers (`f64x4`).
+/// Exact `0 ULP` parity with `make_combined_sinc` + 2x `dot_avx_f64_dyn`.
+#[inline(never)]
+fn fused_sinc_cubic_2ch_f64(
+    w0_s: &[f64],
+    w1_s: &[f64],
+    s0: &[f64],
+    s1: &[f64],
+    s2: &[f64],
+    s3: &[f64],
+    wt0: f64,
+    wt1: f64,
+    wt2: f64,
+    wt3: f64,
+    len: usize,
+) -> (f64, f64)
+    requires bounds {
+        (len % 8 ≡ 0)
+        × (len + 1 ≤ length w0_s.now)
+        × (len + 1 ≤ length w1_s.now)
+        × (len ≤ length s0.now)
+        × (len ≤ length s1.now)
+        × (len ≤ length s2.now)
+        × (len ≤ length s3.now)
+    }
+{
+    let vw0 = f64x4::splat(wt0);
+    let vw1 = f64x4::splat(wt1);
+    let vw2 = f64x4::splat(wt2);
+    let vw3 = f64x4::splat(wt3);
+    let vz = f64x4::splat(0.0_f64);
+
+    let mut a0_0 = vz;
+    let mut a0_1 = vz;
+    let mut a0_2 = vz;
+    let mut a0_3 = vz;
+    let mut a1_0 = vz;
+    let mut a1_1 = vz;
+    let mut a1_2 = vz;
+    let mut a1_3 = vz;
+
+    let mut idx: usize = 0;
+    'blk16: while idx + 16 <= len {
+        let c0 = fma_f64x4(
+            vw3,
+            load_f64x4(s3, idx),
+            fma_f64x4(
+                vw2,
+                load_f64x4(s2, idx),
+                fma_f64x4(vw1, load_f64x4(s1, idx), fma_f64x4(vw0, load_f64x4(s0, idx), vz)),
+            ),
+        );
+        a0_0 = fma_f64x4(load_f64x4(w0_s, idx), c0, a0_0);
+        a1_0 = fma_f64x4(load_f64x4(w1_s, idx), c0, a1_0);
+
+        let k1 = idx + 4;
+        let c1 = fma_f64x4(
+            vw3,
+            load_f64x4(s3, k1),
+            fma_f64x4(
+                vw2,
+                load_f64x4(s2, k1),
+                fma_f64x4(vw1, load_f64x4(s1, k1), fma_f64x4(vw0, load_f64x4(s0, k1), vz)),
+            ),
+        );
+        a0_1 = fma_f64x4(load_f64x4(w0_s, k1), c1, a0_1);
+        a1_1 = fma_f64x4(load_f64x4(w1_s, k1), c1, a1_1);
+
+        let k2 = idx + 8;
+        let c2 = fma_f64x4(
+            vw3,
+            load_f64x4(s3, k2),
+            fma_f64x4(
+                vw2,
+                load_f64x4(s2, k2),
+                fma_f64x4(vw1, load_f64x4(s1, k2), fma_f64x4(vw0, load_f64x4(s0, k2), vz)),
+            ),
+        );
+        a0_2 = fma_f64x4(load_f64x4(w0_s, k2), c2, a0_2);
+        a1_2 = fma_f64x4(load_f64x4(w1_s, k2), c2, a1_2);
+
+        let k3 = idx + 12;
+        let c3 = fma_f64x4(
+            vw3,
+            load_f64x4(s3, k3),
+            fma_f64x4(
+                vw2,
+                load_f64x4(s2, k3),
+                fma_f64x4(vw1, load_f64x4(s1, k3), fma_f64x4(vw0, load_f64x4(s0, k3), vz)),
+            ),
+        );
+        a0_3 = fma_f64x4(load_f64x4(w0_s, k3), c3, a0_3);
+        a1_3 = fma_f64x4(load_f64x4(w1_s, k3), c3, a1_3);
+
+        idx += 16;
+    }
+
+    'blk4: while idx + 4 <= len {
+        let c0 = fma_f64x4(
+            vw3,
+            load_f64x4(s3, idx),
+            fma_f64x4(
+                vw2,
+                load_f64x4(s2, idx),
+                fma_f64x4(vw1, load_f64x4(s1, idx), fma_f64x4(vw0, load_f64x4(s0, idx), vz)),
+            ),
+        );
+        a0_0 = fma_f64x4(load_f64x4(w0_s, idx), c0, a0_0);
+        a1_0 = fma_f64x4(load_f64x4(w1_s, idx), c0, a1_0);
+        idx += 4;
+    }
+
+    let r0 = add64(hsum_avx_f64x4(a0_0, a0_1, a0_2, a0_3), mul64(0.0_f64, w0_s[len]));
+    let r1 = add64(hsum_avx_f64x4(a1_0, a1_1, a1_2, a1_3), mul64(0.0_f64, w1_s[len]));
+    (r0, r1)
+}
+
+#[inline(never)]
+pub fn opt_sinc_cubic_2ch_block_f32(
+    sincs: &[f32],
+    sinc_len: usize,
+    wave0: &[f32],
+    wave1: &[f32],
+    bases: &[usize],
+    subs: &[usize],
+    shifts: &[usize],
+    weights: &[f32],
+    combined: &mut [f32],
+    out: &mut [f32],
+    output_offset: usize,
+    nbr_frames: usize,
+)
+    requires bounds {
+        (8 ≤ sinc_len)
+        × (sinc_len % 8 ≡ 0)
+        × (sinc_len ≤ length sincs.now)
+        × (sinc_len + 1 ≤ length wave0.now)
+        × (length wave1.now ≡ length wave0.now)
+        × (nbr_frames ≤ 100000000)
+        × (output_offset ≤ 100000000)
+        × (length bases.now ≡ nbr_frames)
+        × (length subs.now ≡ 4 * nbr_frames)
+        × (length shifts.now ≡ 4 * nbr_frames)
+        × (length weights.now ≡ 4 * nbr_frames)
+        × (length combined.old ≡ sinc_len + 1)
+        × (2 * (output_offset + nbr_frames) ≤ length out.old)
+    }
+    ensures kept {
+        (length combined.new ≡ sinc_len + 1)
+        × (length out.new ≡ length out.old)
+    }
+{
+    let max_base = wave0.len() - sinc_len;
+    let max_sub = sincs.len() - sinc_len + 1;
+    if !all_lt(bases, max_base) || !all_lt(subs, max_sub) || !all_lt(shifts, 2) {
+        return;
+    }
+
+    let mut f: usize = 0;
+    'frm: while f < nbr_frames {
+        let i4 = 4 * f;
+        let sh0 = fetch_pos(shifts, i4, 2);
+        let sh1 = fetch_pos(shifts, i4 + 1, 2);
+        let sh2 = fetch_pos(shifts, i4 + 2, 2);
+        let sh3 = fetch_pos(shifts, i4 + 3, 2);
+        let s0 = fetch_pos(subs, i4, max_sub);
+        let s1 = fetch_pos(subs, i4 + 1, max_sub);
+        let s2 = fetch_pos(subs, i4 + 2, max_sub);
+        let s3 = fetch_pos(subs, i4 + 3, max_sub);
+        let base = fetch_pos(bases, f, max_base);
+        let wt0 = weights[i4];
+        let wt1 = weights[i4 + 1];
+        let wt2 = weights[i4 + 2];
+        let wt3 = weights[i4 + 3];
+        let out_idx = 2 * (output_offset + f);
+
+        if (sh0 | sh1 | sh2 | sh3) == 0 {
+            let (r0, r1) = fused_sinc_cubic_2ch_f32(
+                wave0.split_at(base).1,
+                wave1.split_at(base).1,
+                sincs.split_at(s0).1,
+                sincs.split_at(s1).1,
+                sincs.split_at(s2).1,
+                sincs.split_at(s3).1,
+                wt0,
+                wt1,
+                wt2,
+                wt3,
+                sinc_len,
+            );
+            write_stereo_f32(out, out_idx, r0, r1);
+        } else {
+            let mut z: usize = 0;
+            'clr: while z <= sinc_len {
+                combined[z] = 0.0_f32;
+                z += 1;
+            }
+            opt_sinc_accum_scaled_f32(combined.split_at_mut(sh0).1, wt0, sincs.split_at(s0).1.split_at(sinc_len).0);
+            opt_sinc_accum_scaled_f32(combined.split_at_mut(sh1).1, wt1, sincs.split_at(s1).1.split_at(sinc_len).0);
+            opt_sinc_accum_scaled_f32(combined.split_at_mut(sh2).1, wt2, sincs.split_at(s2).1.split_at(sinc_len).0);
+            opt_sinc_accum_scaled_f32(combined.split_at_mut(sh3).1, wt3, sincs.split_at(s3).1.split_at(sinc_len).0);
+            let c_last = combined[sinc_len];
+            let (c_head, _) = combined.split_at(sinc_len);
+            let r0 = add32(dot_avx_f32_slice(wave0.split_at(base).1, c_head, sinc_len), mul32(c_last, wave0[base + sinc_len]));
+            let r1 = add32(dot_avx_f32_slice(wave1.split_at(base).1, c_head, sinc_len), mul32(c_last, wave1[base + sinc_len]));
+            write_stereo_f32(out, out_idx, r0, r1);
+        }
+        f += 1;
+    }
+}
+
+#[inline(never)]
+pub fn opt_sinc_cubic_2ch_block_f64(
+    sincs: &[f64],
+    sinc_len: usize,
+    wave0: &[f64],
+    wave1: &[f64],
+    bases: &[usize],
+    subs: &[usize],
+    shifts: &[usize],
+    weights: &[f64],
+    combined: &mut [f64],
+    out: &mut [f64],
+    output_offset: usize,
+    nbr_frames: usize,
+)
+    requires bounds {
+        (8 ≤ sinc_len)
+        × (sinc_len % 8 ≡ 0)
+        × (sinc_len ≤ length sincs.now)
+        × (sinc_len + 1 ≤ length wave0.now)
+        × (length wave1.now ≡ length wave0.now)
+        × (nbr_frames ≤ 100000000)
+        × (output_offset ≤ 100000000)
+        × (length bases.now ≡ nbr_frames)
+        × (length subs.now ≡ 4 * nbr_frames)
+        × (length shifts.now ≡ 4 * nbr_frames)
+        × (length weights.now ≡ 4 * nbr_frames)
+        × (length combined.old ≡ sinc_len + 1)
+        × (2 * (output_offset + nbr_frames) ≤ length out.old)
+    }
+    ensures kept {
+        (length combined.new ≡ sinc_len + 1)
+        × (length out.new ≡ length out.old)
+    }
+{
+    let max_base = wave0.len() - sinc_len;
+    let max_sub = sincs.len() - sinc_len + 1;
+    if !all_lt(bases, max_base) || !all_lt(subs, max_sub) || !all_lt(shifts, 2) {
+        return;
+    }
+
+    let mut f: usize = 0;
+    'frm: while f < nbr_frames {
+        let i4 = 4 * f;
+        let sh0 = fetch_pos(shifts, i4, 2);
+        let sh1 = fetch_pos(shifts, i4 + 1, 2);
+        let sh2 = fetch_pos(shifts, i4 + 2, 2);
+        let sh3 = fetch_pos(shifts, i4 + 3, 2);
+        let s0 = fetch_pos(subs, i4, max_sub);
+        let s1 = fetch_pos(subs, i4 + 1, max_sub);
+        let s2 = fetch_pos(subs, i4 + 2, max_sub);
+        let s3 = fetch_pos(subs, i4 + 3, max_sub);
+        let base = fetch_pos(bases, f, max_base);
+        let wt0 = weights[i4];
+        let wt1 = weights[i4 + 1];
+        let wt2 = weights[i4 + 2];
+        let wt3 = weights[i4 + 3];
+        let out_idx = 2 * (output_offset + f);
+
+        if (sh0 | sh1 | sh2 | sh3) == 0 {
+            let (r0, r1) = fused_sinc_cubic_2ch_f64(
+                wave0.split_at(base).1,
+                wave1.split_at(base).1,
+                sincs.split_at(s0).1,
+                sincs.split_at(s1).1,
+                sincs.split_at(s2).1,
+                sincs.split_at(s3).1,
+                wt0,
+                wt1,
+                wt2,
+                wt3,
+                sinc_len,
+            );
+            write_stereo_f64(out, out_idx, r0, r1);
+        } else {
+            let mut z: usize = 0;
+            'clr: while z <= sinc_len {
+                combined[z] = 0.0_f64;
+                z += 1;
+            }
+            opt_sinc_accum_scaled_f64(combined.split_at_mut(sh0).1, wt0, sincs.split_at(s0).1.split_at(sinc_len).0);
+            opt_sinc_accum_scaled_f64(combined.split_at_mut(sh1).1, wt1, sincs.split_at(s1).1.split_at(sinc_len).0);
+            opt_sinc_accum_scaled_f64(combined.split_at_mut(sh2).1, wt2, sincs.split_at(s2).1.split_at(sinc_len).0);
+            opt_sinc_accum_scaled_f64(combined.split_at_mut(sh3).1, wt3, sincs.split_at(s3).1.split_at(sinc_len).0);
+            let c_last = combined[sinc_len];
+            let (c_head, _) = combined.split_at(sinc_len);
+            let r0 = add64(dot_avx_f64_slice(wave0.split_at(base).1, c_head, sinc_len), mul64(c_last, wave0[base + sinc_len]));
+            let r1 = add64(dot_avx_f64_slice(wave1.split_at(base).1, c_head, sinc_len), mul64(c_last, wave1[base + sinc_len]));
+            write_stereo_f64(out, out_idx, r0, r1);
+        }
+        f += 1;
+    }
+}
+
+/// Fused 2-row dot product against one wave slice (`f32x8`).
+#[inline(never)]
+fn dot2_same_wave_f32(wave_cut: &[f32], s0: &[f32], s1: &[f32], len: usize) -> (f32, f32)
+    requires bounds {
+        (len % 8 ≡ 0)
+        × (len ≤ length wave_cut.now)
+        × (len ≤ length s0.now)
+        × (len ≤ length s1.now)
+    }
+{
+    let vz = f32x8::splat(0.0_f32);
+    let mut a0_0 = vz;
+    let mut a0_1 = vz;
+    let mut a0_2 = vz;
+    let mut a0_3 = vz;
+    let mut a1_0 = vz;
+    let mut a1_1 = vz;
+    let mut a1_2 = vz;
+    let mut a1_3 = vz;
+    let mut idx: usize = 0;
+
+    'blk32: while idx + 32 <= len {
+        let w0 = load_f32x8(wave_cut, idx);
+        a0_0 = fma_f32x8(w0, load_f32x8(s0, idx), a0_0);
+        a1_0 = fma_f32x8(w0, load_f32x8(s1, idx), a1_0);
+
+        let w1 = load_f32x8(wave_cut, idx + 8);
+        a0_1 = fma_f32x8(w1, load_f32x8(s0, idx + 8), a0_1);
+        a1_1 = fma_f32x8(w1, load_f32x8(s1, idx + 8), a1_1);
+
+        let w2 = load_f32x8(wave_cut, idx + 16);
+        a0_2 = fma_f32x8(w2, load_f32x8(s0, idx + 16), a0_2);
+        a1_2 = fma_f32x8(w2, load_f32x8(s1, idx + 16), a1_2);
+
+        let w3 = load_f32x8(wave_cut, idx + 24);
+        a0_3 = fma_f32x8(w3, load_f32x8(s0, idx + 24), a0_3);
+        a1_3 = fma_f32x8(w3, load_f32x8(s1, idx + 24), a1_3);
+        idx += 32;
+    }
+
+    'blk8: while idx + 8 <= len {
+        let w0 = load_f32x8(wave_cut, idx);
+        a0_0 = fma_f32x8(w0, load_f32x8(s0, idx), a0_0);
+        a1_0 = fma_f32x8(w0, load_f32x8(s1, idx), a1_0);
+        idx += 8;
+    }
+
+    (hsum_avx_f32x8(a0_0, a0_1, a0_2, a0_3), hsum_avx_f32x8(a1_0, a1_1, a1_2, a1_3))
+}
+
+/// Fused 2-row dot product against one wave slice (`f64x4`).
+#[inline(never)]
+fn dot2_same_wave_f64(wave_cut: &[f64], s0: &[f64], s1: &[f64], len: usize) -> (f64, f64)
+    requires bounds {
+        (len % 8 ≡ 0)
+        × (len ≤ length wave_cut.now)
+        × (len ≤ length s0.now)
+        × (len ≤ length s1.now)
+    }
+{
+    let vz = f64x4::splat(0.0_f64);
+    let mut a0_0 = vz;
+    let mut a0_1 = vz;
+    let mut a0_2 = vz;
+    let mut a0_3 = vz;
+    let mut a1_0 = vz;
+    let mut a1_1 = vz;
+    let mut a1_2 = vz;
+    let mut a1_3 = vz;
+    let mut idx: usize = 0;
+
+    'blk16: while idx + 16 <= len {
+        let w0 = load_f64x4(wave_cut, idx);
+        a0_0 = fma_f64x4(w0, load_f64x4(s0, idx), a0_0);
+        a1_0 = fma_f64x4(w0, load_f64x4(s1, idx), a1_0);
+
+        let w1 = load_f64x4(wave_cut, idx + 4);
+        a0_1 = fma_f64x4(w1, load_f64x4(s0, idx + 4), a0_1);
+        a1_1 = fma_f64x4(w1, load_f64x4(s1, idx + 4), a1_1);
+
+        let w2 = load_f64x4(wave_cut, idx + 8);
+        a0_2 = fma_f64x4(w2, load_f64x4(s0, idx + 8), a0_2);
+        a1_2 = fma_f64x4(w2, load_f64x4(s1, idx + 8), a1_2);
+
+        let w3 = load_f64x4(wave_cut, idx + 12);
+        a0_3 = fma_f64x4(w3, load_f64x4(s0, idx + 12), a0_3);
+        a1_3 = fma_f64x4(w3, load_f64x4(s1, idx + 12), a1_3);
+        idx += 16;
+    }
+
+    'blk4: while idx + 4 <= len {
+        let w0 = load_f64x4(wave_cut, idx);
+        a0_0 = fma_f64x4(w0, load_f64x4(s0, idx), a0_0);
+        a1_0 = fma_f64x4(w0, load_f64x4(s1, idx), a1_0);
+        idx += 4;
+    }
+
+    (hsum_avx_f64x4(a0_0, a0_1, a0_2, a0_3), hsum_avx_f64x4(a1_0, a1_1, a1_2, a1_3))
+}
+
+/// Fused 1-sinc-row dot product against 2 stereo wave slices (`f64x4`).
+#[inline(never)]
+fn dot2_same_sinc_f64(w0_s: &[f64], w1_s: &[f64], sinc: &[f64], len: usize) -> (f64, f64)
+    requires bounds {
+        (len % 8 ≡ 0)
+        × (len ≤ length w0_s.now)
+        × (len ≤ length w1_s.now)
+        × (len ≤ length sinc.now)
+    }
+{
+    let vz = f64x4::splat(0.0_f64);
+    let mut a0_0 = vz;
+    let mut a0_1 = vz;
+    let mut a0_2 = vz;
+    let mut a0_3 = vz;
+    let mut a1_0 = vz;
+    let mut a1_1 = vz;
+    let mut a1_2 = vz;
+    let mut a1_3 = vz;
+    let mut idx: usize = 0;
+
+    'blk16: while idx + 16 <= len {
+        let s0 = load_f64x4(sinc, idx);
+        a0_0 = fma_f64x4(load_f64x4(w0_s, idx), s0, a0_0);
+        a1_0 = fma_f64x4(load_f64x4(w1_s, idx), s0, a1_0);
+
+        let s1 = load_f64x4(sinc, idx + 4);
+        a0_1 = fma_f64x4(load_f64x4(w0_s, idx + 4), s1, a0_1);
+        a1_1 = fma_f64x4(load_f64x4(w1_s, idx + 4), s1, a1_1);
+
+        let s2 = load_f64x4(sinc, idx + 8);
+        a0_2 = fma_f64x4(load_f64x4(w0_s, idx + 8), s2, a0_2);
+        a1_2 = fma_f64x4(load_f64x4(w1_s, idx + 8), s2, a1_2);
+
+        let s3 = load_f64x4(sinc, idx + 12);
+        a0_3 = fma_f64x4(load_f64x4(w0_s, idx + 12), s3, a0_3);
+        a1_3 = fma_f64x4(load_f64x4(w1_s, idx + 12), s3, a1_3);
+        idx += 16;
+    }
+
+    'blk4: while idx + 4 <= len {
+        let s0 = load_f64x4(sinc, idx);
+        a0_0 = fma_f64x4(load_f64x4(w0_s, idx), s0, a0_0);
+        a1_0 = fma_f64x4(load_f64x4(w1_s, idx), s0, a1_0);
+        idx += 4;
+    }
+
+    (hsum_avx_f64x4(a0_0, a0_1, a0_2, a0_3), hsum_avx_f64x4(a1_0, a1_1, a1_2, a1_3))
+}
+
+#[inline(never)]
+pub fn opt_sinc_cubic_1ch_block_f32(
+    sincs: &[f32],
+    sinc_len: usize,
+    wave: &[f32],
+    bases: &[usize],
+    subs: &[usize],
+    fracs: &[f32],
+    out: &mut [f32],
+    output_offset: usize,
+    nbr_frames: usize,
+)
+    requires bounds {
+        (8 ≤ sinc_len)
+        × (sinc_len % 8 ≡ 0)
+        × (sinc_len ≤ length sincs.now)
+        × (sinc_len + 1 ≤ length wave.now)
+        × (nbr_frames ≤ 100000000)
+        × (output_offset ≤ 100000000)
+        × (length bases.now ≡ 4 * nbr_frames)
+        × (length subs.now ≡ 4 * nbr_frames)
+        × (length fracs.now ≡ nbr_frames)
+        × (output_offset + nbr_frames ≤ length out.old)
+    }
+    ensures kept { length out.new ≡ length out.old }
+{
+    let max_base = wave.len() - sinc_len;
+    let max_sub = sincs.len() - sinc_len + 1;
+    if !all_lt(bases, max_base) || !all_lt(subs, max_sub) {
+        return;
+    }
+
+    let mut f: usize = 0;
+    'frm: while f < nbr_frames {
+        let base4 = 4 * f;
+        let b0 = fetch_pos(bases, base4, max_base);
+        let b1 = fetch_pos(bases, base4 + 1, max_base);
+        let b2 = fetch_pos(bases, base4 + 2, max_base);
+        let b3 = fetch_pos(bases, base4 + 3, max_base);
+        let s0 = fetch_pos(subs, base4, max_sub);
+        let s1 = fetch_pos(subs, base4 + 1, max_sub);
+        let s2 = fetch_pos(subs, base4 + 2, max_sub);
+        let s3 = fetch_pos(subs, base4 + 3, max_sub);
+        let (y0, y1) = if b0 == b1 {
+            dot2_same_wave_f32(wave.split_at(b0).1, sincs.split_at(s0).1, sincs.split_at(s1).1, sinc_len)
+        } else {
+            (
+                dot_avx_f32_slice(wave.split_at(b0).1, sincs.split_at(s0).1, sinc_len),
+                dot_avx_f32_slice(wave.split_at(b1).1, sincs.split_at(s1).1, sinc_len),
+            )
+        };
+        let (y2, y3) = if b2 == b3 {
+            dot2_same_wave_f32(wave.split_at(b2).1, sincs.split_at(s2).1, sincs.split_at(s3).1, sinc_len)
+        } else {
+            (
+                dot_avx_f32_slice(wave.split_at(b2).1, sincs.split_at(s2).1, sinc_len),
+                dot_avx_f32_slice(wave.split_at(b3).1, sincs.split_at(s3).1, sinc_len),
+            )
+        };
+        out[output_offset + f] = sinc_interp_cubic_f32(fracs[f], y0, y1, y2, y3);
+        f += 1;
+    }
+}
+
+#[inline(never)]
+pub fn opt_sinc_cubic_1ch_block_f64(
+    sincs: &[f64],
+    sinc_len: usize,
+    wave: &[f64],
+    bases: &[usize],
+    subs: &[usize],
+    fracs: &[f64],
+    out: &mut [f64],
+    output_offset: usize,
+    nbr_frames: usize,
+)
+    requires bounds {
+        (8 ≤ sinc_len)
+        × (sinc_len % 8 ≡ 0)
+        × (sinc_len ≤ length sincs.now)
+        × (sinc_len + 1 ≤ length wave.now)
+        × (nbr_frames ≤ 100000000)
+        × (output_offset ≤ 100000000)
+        × (length bases.now ≡ 4 * nbr_frames)
+        × (length subs.now ≡ 4 * nbr_frames)
+        × (length fracs.now ≡ nbr_frames)
+        × (output_offset + nbr_frames ≤ length out.old)
+    }
+    ensures kept { length out.new ≡ length out.old }
+{
+    let max_base = wave.len() - sinc_len;
+    let max_sub = sincs.len() - sinc_len + 1;
+    if !all_lt(bases, max_base) || !all_lt(subs, max_sub) {
+        return;
+    }
+
+    let mut f: usize = 0;
+    'frm: while f < nbr_frames {
+        let base4 = 4 * f;
+        let b0 = fetch_pos(bases, base4, max_base);
+        let b1 = fetch_pos(bases, base4 + 1, max_base);
+        let b2 = fetch_pos(bases, base4 + 2, max_base);
+        let b3 = fetch_pos(bases, base4 + 3, max_base);
+        let s0 = fetch_pos(subs, base4, max_sub);
+        let s1 = fetch_pos(subs, base4 + 1, max_sub);
+        let s2 = fetch_pos(subs, base4 + 2, max_sub);
+        let s3 = fetch_pos(subs, base4 + 3, max_sub);
+        let (y0, y1) = if b0 == b1 {
+            dot2_same_wave_f64(wave.split_at(b0).1, sincs.split_at(s0).1, sincs.split_at(s1).1, sinc_len)
+        } else {
+            (
+                dot_avx_f64_slice(wave.split_at(b0).1, sincs.split_at(s0).1, sinc_len),
+                dot_avx_f64_slice(wave.split_at(b1).1, sincs.split_at(s1).1, sinc_len),
+            )
+        };
+        let (y2, y3) = if b2 == b3 {
+            dot2_same_wave_f64(wave.split_at(b2).1, sincs.split_at(s2).1, sincs.split_at(s3).1, sinc_len)
+        } else {
+            (
+                dot_avx_f64_slice(wave.split_at(b2).1, sincs.split_at(s2).1, sinc_len),
+                dot_avx_f64_slice(wave.split_at(b3).1, sincs.split_at(s3).1, sinc_len),
+            )
+        };
+        out[output_offset + f] = sinc_interp_cubic_f64(fracs[f], y0, y1, y2, y3);
+        f += 1;
+    }
+}
+
+#[inline(never)]
+pub fn opt_sinc_linear_2ch_block_f64(
+    sincs: &[f64],
+    sinc_len: usize,
+    wave0: &[f64],
+    wave1: &[f64],
+    bases: &[usize],
+    subs: &[usize],
+    fracs: &[f64],
+    out: &mut [f64],
+    output_offset: usize,
+    nbr_frames: usize,
+)
+    requires bounds {
+        (8 ≤ sinc_len)
+        × (sinc_len % 8 ≡ 0)
+        × (sinc_len ≤ length sincs.now)
+        × (sinc_len + 1 ≤ length wave0.now)
+        × (length wave1.now ≡ length wave0.now)
+        × (nbr_frames ≤ 100000000)
+        × (output_offset ≤ 100000000)
+        × (length bases.now ≡ 2 * nbr_frames)
+        × (length subs.now ≡ 2 * nbr_frames)
+        × (length fracs.now ≡ nbr_frames)
+        × (2 * (output_offset + nbr_frames) ≤ length out.old)
+    }
+    ensures kept { length out.new ≡ length out.old }
+{
+    let max_base = wave0.len() - sinc_len;
+    let max_sub = sincs.len() - sinc_len + 1;
+    if !all_lt(bases, max_base) || !all_lt(subs, max_sub) {
+        return;
+    }
+
+    let mut f: usize = 0;
+    'frm: while f < nbr_frames {
+        let base2 = 2 * f;
+        let b0 = fetch_pos(bases, base2, max_base);
+        let b1 = fetch_pos(bases, base2 + 1, max_base);
+        let s0 = fetch_pos(subs, base2, max_sub);
+        let s1 = fetch_pos(subs, base2 + 1, max_sub);
+        let (y0_c0, y0_c1) = dot2_same_sinc_f64(
+            wave0.split_at(b0).1,
+            wave1.split_at(b0).1,
+            sincs.split_at(s0).1,
+            sinc_len,
+        );
+        let (y1_c0, y1_c1) = dot2_same_sinc_f64(
+            wave0.split_at(b1).1,
+            wave1.split_at(b1).1,
+            sincs.split_at(s1).1,
+            sinc_len,
+        );
+        let x = fracs[f];
+        let out_idx = 2 * (output_offset + f);
+        out[out_idx] = add64(y0_c0, mul64(x, sub64(y1_c0, y0_c0)));
+        out[out_idx + 1] = add64(y0_c1, mul64(x, sub64(y1_c1, y0_c1)));
+        f += 1;
+    }
+}
+
+// ============================================================================
+// 3. AVX2 Polynomial Interpolation Block Kernels (`f64x4` & `f32x8`, 0 ULP)
+// ============================================================================
+
+#[inline(always)]
+fn eval_poly_cubic_f64x4(x: f64x4, y0: f64x4, y1: f64x4, y2: f64x4, y3: f64x4) -> f64x4 {
+    let c_neg13 = f64x4::splat(-(1.0_f64 / 3.0_f64));
+    let c_half = f64x4::splat(0.5_f64);
+    let c_16 = f64x4::splat(1.0_f64 / 6.0_f64);
+    let a0 = y1;
+    let a1 = ((c_neg13 * y0 - c_half * y1) + y2) - c_16 * y3;
+    let a2 = c_half * (y0 + y2) - y1;
+    let a3 = c_half * (y1 - y2) + c_16 * (y3 - y0);
+    a0 + x * (a1 + x * (a2 + x * a3))
+}
+
+#[inline(always)]
+fn eval_poly_cubic_f32x8(x: f32x8, y0: f32x8, y1: f32x8, y2: f32x8, y3: f32x8) -> f32x8 {
+    let c_neg13 = f32x8::splat(-(1.0_f32 / 3.0_f32));
+    let c_half = f32x8::splat(0.5_f32);
+    let c_16 = f32x8::splat(1.0_f32 / 6.0_f32);
+    let a0 = y1;
+    let a1 = ((c_neg13 * y0 - c_half * y1) + y2) - c_16 * y3;
+    let a2 = c_half * (y0 + y2) - y1;
+    let a3 = c_half * (y1 - y2) + c_16 * (y3 - y0);
+    a0 + x * (a1 + x * (a2 + x * a3))
+}
+
+#[inline(always)]
+fn eval_poly_quintic_f64x4(
+    x: f64x4,
+    a: f64x4,
+    b: f64x4,
+    c: f64x4,
+    d: f64x4,
+    e: f64x4,
+    f: f64x4,
+) -> f64x4 {
+    let k5 = ((((-a + f64x4::splat(5.0_f64) * b) - f64x4::splat(10.0_f64) * c)
+        + f64x4::splat(10.0_f64) * d)
+        - f64x4::splat(5.0_f64) * e)
+        + f;
+    let k4 = (((f64x4::splat(5.0_f64) * a - f64x4::splat(20.0_f64) * b)
+        + f64x4::splat(30.0_f64) * c)
+        - f64x4::splat(20.0_f64) * d)
+        + f64x4::splat(5.0_f64) * e;
+    let k3 = ((((f64x4::splat(-5.0_f64) * a - f64x4::splat(5.0_f64) * b)
+        + f64x4::splat(50.0_f64) * c)
+        - f64x4::splat(70.0_f64) * d)
+        + f64x4::splat(35.0_f64) * e)
+        - f64x4::splat(5.0_f64) * f;
+    let k2 = (((f64x4::splat(-5.0_f64) * a + f64x4::splat(80.0_f64) * b)
+        - f64x4::splat(150.0_f64) * c)
+        + f64x4::splat(80.0_f64) * d)
+        - f64x4::splat(5.0_f64) * e;
+    let k1 = ((((f64x4::splat(6.0_f64) * a - f64x4::splat(60.0_f64) * b)
+        - f64x4::splat(40.0_f64) * c)
+        + f64x4::splat(120.0_f64) * d)
+        - f64x4::splat(30.0_f64) * e)
+        + f64x4::splat(4.0_f64) * f;
+    let k0 = f64x4::splat(120.0_f64) * c;
+    let val = k0 + x * (k1 + x * (k2 + x * (k3 + x * (k4 + x * k5))));
+    f64x4::splat(1.0_f64 / 120.0_f64) * val
+}
+
+#[inline(never)]
+pub fn opt_poly_cubic_2ch_block_f64(
+    wave0: &[f64],
+    wave1: &[f64],
+    starts: &[usize],
+    fracs: &[f64],
+    out: &mut [f64],
+    output_offset: usize,
+    nbr_frames: usize,
+)
+    requires bounds {
+        (4 ≤ length wave0.now)
+        × (length wave1.now ≡ length wave0.now)
+        × (nbr_frames ≤ 100000000)
+        × (output_offset ≤ 100000000)
+        × (length starts.now ≡ nbr_frames)
+        × (length fracs.now ≡ nbr_frames)
+        × (2 * (output_offset + nbr_frames) ≤ length out.old)
+    }
+    ensures kept { length out.new ≡ length out.old }
+{
+    let max_start = wave0.len() - 3;
+    if !all_lt(starts, max_start) {
+        return;
+    }
+    let mut f: usize = 0;
+    'vec4: while f + 4 <= nbr_frames {
+        let s0 = fetch_pos(starts, f, max_start);
+        let s1 = fetch_pos(starts, f + 1, max_start);
+        let s2 = fetch_pos(starts, f + 2, max_start);
+        let s3 = fetch_pos(starts, f + 3, max_start);
+        let xv = load_f64x4(fracs, f);
+        let r0 = eval_poly_cubic_f64x4(
+            xv,
+            f64x4::from_array([wave0[s0], wave0[s1], wave0[s2], wave0[s3]]),
+            f64x4::from_array([wave0[s0 + 1], wave0[s1 + 1], wave0[s2 + 1], wave0[s3 + 1]]),
+            f64x4::from_array([wave0[s0 + 2], wave0[s1 + 2], wave0[s2 + 2], wave0[s3 + 2]]),
+            f64x4::from_array([wave0[s0 + 3], wave0[s1 + 3], wave0[s2 + 3], wave0[s3 + 3]]),
+        );
+        let r1 = eval_poly_cubic_f64x4(
+            xv,
+            f64x4::from_array([wave1[s0], wave1[s1], wave1[s2], wave1[s3]]),
+            f64x4::from_array([wave1[s0 + 1], wave1[s1 + 1], wave1[s2 + 1], wave1[s3 + 1]]),
+            f64x4::from_array([wave1[s0 + 2], wave1[s1 + 2], wave1[s2 + 2], wave1[s3 + 2]]),
+            f64x4::from_array([wave1[s0 + 3], wave1[s1 + 3], wave1[s2 + 3], wave1[s3 + 3]]),
+        );
+        let (lo, hi) = r0.interleave(r1);
+        let out_idx = 2 * (output_offset + f);
+        store_f64x4(out, out_idx, lo);
+        store_f64x4(out, out_idx + 4, hi);
+        f += 4;
+    }
+    'tail: while f < nbr_frames {
+        let s = fetch_pos(starts, f, max_start);
+        let x = fracs[f];
+        let out_idx = 2 * (output_offset + f);
+        out[out_idx] = poly_cubic_scalar_f64(x, wave0[s], wave0[s + 1], wave0[s + 2], wave0[s + 3]);
+        out[out_idx + 1] =
+            poly_cubic_scalar_f64(x, wave1[s], wave1[s + 1], wave1[s + 2], wave1[s + 3]);
+        f += 1;
+    }
+}
+
+#[inline(never)]
+pub fn opt_poly_cubic_2ch_block_f32(
+    wave0: &[f32],
+    wave1: &[f32],
+    starts: &[usize],
+    fracs: &[f32],
+    out: &mut [f32],
+    output_offset: usize,
+    nbr_frames: usize,
+)
+    requires bounds {
+        (4 ≤ length wave0.now)
+        × (length wave1.now ≡ length wave0.now)
+        × (nbr_frames ≤ 100000000)
+        × (output_offset ≤ 100000000)
+        × (length starts.now ≡ nbr_frames)
+        × (length fracs.now ≡ nbr_frames)
+        × (2 * (output_offset + nbr_frames) ≤ length out.old)
+    }
+    ensures kept { length out.new ≡ length out.old }
+{
+    let max_start = wave0.len() - 3;
+    if !all_lt(starts, max_start) {
+        return;
+    }
+    let mut f: usize = 0;
+    'vec8: while f + 8 <= nbr_frames {
+        let s0 = fetch_pos(starts, f, max_start);
+        let s1 = fetch_pos(starts, f + 1, max_start);
+        let s2 = fetch_pos(starts, f + 2, max_start);
+        let s3 = fetch_pos(starts, f + 3, max_start);
+        let s4 = fetch_pos(starts, f + 4, max_start);
+        let s5 = fetch_pos(starts, f + 5, max_start);
+        let s6 = fetch_pos(starts, f + 6, max_start);
+        let s7 = fetch_pos(starts, f + 7, max_start);
+        let xv = load_f32x8(fracs, f);
+        let r0 = eval_poly_cubic_f32x8(
+            xv,
+            f32x8::from_array([wave0[s0], wave0[s1], wave0[s2], wave0[s3], wave0[s4], wave0[s5], wave0[s6], wave0[s7]]),
+            f32x8::from_array([wave0[s0 + 1], wave0[s1 + 1], wave0[s2 + 1], wave0[s3 + 1], wave0[s4 + 1], wave0[s5 + 1], wave0[s6 + 1], wave0[s7 + 1]]),
+            f32x8::from_array([wave0[s0 + 2], wave0[s1 + 2], wave0[s2 + 2], wave0[s3 + 2], wave0[s4 + 2], wave0[s5 + 2], wave0[s6 + 2], wave0[s7 + 2]]),
+            f32x8::from_array([wave0[s0 + 3], wave0[s1 + 3], wave0[s2 + 3], wave0[s3 + 3], wave0[s4 + 3], wave0[s5 + 3], wave0[s6 + 3], wave0[s7 + 3]]),
+        );
+        let r1 = eval_poly_cubic_f32x8(
+            xv,
+            f32x8::from_array([wave1[s0], wave1[s1], wave1[s2], wave1[s3], wave1[s4], wave1[s5], wave1[s6], wave1[s7]]),
+            f32x8::from_array([wave1[s0 + 1], wave1[s1 + 1], wave1[s2 + 1], wave1[s3 + 1], wave1[s4 + 1], wave1[s5 + 1], wave1[s6 + 1], wave1[s7 + 1]]),
+            f32x8::from_array([wave1[s0 + 2], wave1[s1 + 2], wave1[s2 + 2], wave1[s3 + 2], wave1[s4 + 2], wave1[s5 + 2], wave1[s6 + 2], wave1[s7 + 2]]),
+            f32x8::from_array([wave1[s0 + 3], wave1[s1 + 3], wave1[s2 + 3], wave1[s3 + 3], wave1[s4 + 3], wave1[s5 + 3], wave1[s6 + 3], wave1[s7 + 3]]),
+        );
+        let (lo, hi) = r0.interleave(r1);
+        let out_idx = 2 * (output_offset + f);
+        store_f32x8(out, out_idx, lo);
+        store_f32x8(out, out_idx + 8, hi);
+        f += 8;
+    }
+    'tail: while f < nbr_frames {
+        let s = fetch_pos(starts, f, max_start);
+        let x = fracs[f];
+        let out_idx = 2 * (output_offset + f);
+        out[out_idx] = poly_cubic_scalar_f32(x, wave0[s], wave0[s + 1], wave0[s + 2], wave0[s + 3]);
+        out[out_idx + 1] =
+            poly_cubic_scalar_f32(x, wave1[s], wave1[s + 1], wave1[s + 2], wave1[s + 3]);
+        f += 1;
+    }
+}
+
+#[inline(never)]
+pub fn opt_poly_cubic_1ch_block_f64(
+    wave: &[f64],
+    starts: &[usize],
+    fracs: &[f64],
+    out: &mut [f64],
+    output_offset: usize,
+    nbr_frames: usize,
+)
+    requires bounds {
+        (4 ≤ length wave.now)
+        × (nbr_frames ≤ 100000000)
+        × (output_offset ≤ 100000000)
+        × (length starts.now ≡ nbr_frames)
+        × (length fracs.now ≡ nbr_frames)
+        × (output_offset + nbr_frames ≤ length out.old)
+    }
+    ensures kept { length out.new ≡ length out.old }
+{
+    let max_start = wave.len() - 3;
+    if !all_lt(starts, max_start) {
+        return;
+    }
+    let mut f: usize = 0;
+    'vec4: while f + 4 <= nbr_frames {
+        let s0 = fetch_pos(starts, f, max_start);
+        let s1 = fetch_pos(starts, f + 1, max_start);
+        let s2 = fetch_pos(starts, f + 2, max_start);
+        let s3 = fetch_pos(starts, f + 3, max_start);
+        let xv = load_f64x4(fracs, f);
+        let r0 = eval_poly_cubic_f64x4(
+            xv,
+            f64x4::from_array([wave[s0], wave[s1], wave[s2], wave[s3]]),
+            f64x4::from_array([wave[s0 + 1], wave[s1 + 1], wave[s2 + 1], wave[s3 + 1]]),
+            f64x4::from_array([wave[s0 + 2], wave[s1 + 2], wave[s2 + 2], wave[s3 + 2]]),
+            f64x4::from_array([wave[s0 + 3], wave[s1 + 3], wave[s2 + 3], wave[s3 + 3]]),
+        );
+        store_f64x4(out, output_offset + f, r0);
+        f += 4;
+    }
+    'tail: while f < nbr_frames {
+        let s = fetch_pos(starts, f, max_start);
+        let x = fracs[f];
+        out[output_offset + f] =
+            poly_cubic_scalar_f64(x, wave[s], wave[s + 1], wave[s + 2], wave[s + 3]);
+        f += 1;
+    }
+}
+
+#[inline(never)]
+pub fn opt_poly_quintic_1ch_block_f64(
+    wave: &[f64],
+    starts: &[usize],
+    fracs: &[f64],
+    out: &mut [f64],
+    output_offset: usize,
+    nbr_frames: usize,
+)
+    requires bounds {
+        (6 ≤ length wave.now)
+        × (nbr_frames ≤ 100000000)
+        × (output_offset ≤ 100000000)
+        × (length starts.now ≡ nbr_frames)
+        × (length fracs.now ≡ nbr_frames)
+        × (output_offset + nbr_frames ≤ length out.old)
+    }
+    ensures kept { length out.new ≡ length out.old }
+{
+    let max_start = wave.len() - 5;
+    if !all_lt(starts, max_start) {
+        return;
+    }
+    let mut f: usize = 0;
+    'vec4: while f + 4 <= nbr_frames {
+        let s0 = fetch_pos(starts, f, max_start);
+        let s1 = fetch_pos(starts, f + 1, max_start);
+        let s2 = fetch_pos(starts, f + 2, max_start);
+        let s3 = fetch_pos(starts, f + 3, max_start);
+        let xv = load_f64x4(fracs, f);
+        let r0 = eval_poly_quintic_f64x4(
+            xv,
+            f64x4::from_array([wave[s0], wave[s1], wave[s2], wave[s3]]),
+            f64x4::from_array([wave[s0 + 1], wave[s1 + 1], wave[s2 + 1], wave[s3 + 1]]),
+            f64x4::from_array([wave[s0 + 2], wave[s1 + 2], wave[s2 + 2], wave[s3 + 2]]),
+            f64x4::from_array([wave[s0 + 3], wave[s1 + 3], wave[s2 + 3], wave[s3 + 3]]),
+            f64x4::from_array([wave[s0 + 4], wave[s1 + 4], wave[s2 + 4], wave[s3 + 4]]),
+            f64x4::from_array([wave[s0 + 5], wave[s1 + 5], wave[s2 + 5], wave[s3 + 5]]),
+        );
+        store_f64x4(out, output_offset + f, r0);
+        f += 4;
+    }
+    'tail: while f < nbr_frames {
+        let s = fetch_pos(starts, f, max_start);
+        let x = fracs[f];
+        out[output_offset + f] = poly_quintic_scalar_f64(
+            x,
+            wave[s],
+            wave[s + 1],
+            wave[s + 2],
+            wave[s + 3],
+            wave[s + 4],
+            wave[s + 5],
+        );
+        f += 1;
+    }
+}
+
+// ============================================================================
+// 4. AVX2 FFT Spectrum Multiply, Overlap-Add, Real-FFT Unpack/Pack (0 ULP)
+// ============================================================================
+
+#[inline(never)]
+pub fn opt_fft_spec_mul_f64(
+    in_re: &[f64],
+    in_im: &[f64],
+    flt_re: &[f64],
+    flt_im: &[f64],
+    out_re: &mut [f64],
+    out_im: &mut [f64],
+    new_len: usize,
+)
+    requires bounds {
+        (new_len ≤ length in_re.now)
+        × (new_len ≤ length in_im.now)
+        × (new_len ≤ length flt_re.now)
+        × (new_len ≤ length flt_im.now)
+        × (new_len ≤ length out_re.old)
+        × (length out_im.old ≡ length out_re.old)
+    }
+    ensures kept {
+        (length out_re.new ≡ length out_re.old)
+        × (length out_im.new ≡ length out_im.old)
+    }
+{
+    let out_len = out_re.len();
+    let mut k: usize = 0;
+    'vec4: while k + 4 <= new_len {
+        let ar = load_f64x4(in_re, k);
+        let ai = load_f64x4(in_im, k);
+        let br = load_f64x4(flt_re, k);
+        let bi = load_f64x4(flt_im, k);
+        store_f64x4(out_re, k, cmul_re_f64x4(ar, ai, br, bi));
+        store_f64x4(out_im, k, cmul_im_f64x4(ar, ai, br, bi));
+        k += 4;
+    }
+    'mul: while k < new_len {
+        let ar = in_re[k];
+        let ai = in_im[k];
+        let br = flt_re[k];
+        let bi = flt_im[k];
+        out_re[k] = sub64(mul64(ar, br), mul64(ai, bi));
+        out_im[k] = add64(mul64(ar, bi), mul64(ai, br));
+        k += 1;
+    }
+    let vz = f64x4::splat(0.0_f64);
+    'z4: while k + 4 <= out_len {
+        store_f64x4(out_re, k, vz);
+        store_f64x4(out_im, k, vz);
+        k += 4;
+    }
+    'zero: while k < out_len {
+        out_re[k] = 0.0_f64;
+        out_im[k] = 0.0_f64;
+        k += 1;
+    }
+}
+
+#[inline(never)]
+pub fn opt_fft_spec_mul_f32(
+    in_re: &[f32],
+    in_im: &[f32],
+    flt_re: &[f32],
+    flt_im: &[f32],
+    out_re: &mut [f32],
+    out_im: &mut [f32],
+    new_len: usize,
+)
+    requires bounds {
+        (new_len ≤ length in_re.now)
+        × (new_len ≤ length in_im.now)
+        × (new_len ≤ length flt_re.now)
+        × (new_len ≤ length flt_im.now)
+        × (new_len ≤ length out_re.old)
+        × (length out_im.old ≡ length out_re.old)
+    }
+    ensures kept {
+        (length out_re.new ≡ length out_re.old)
+        × (length out_im.new ≡ length out_im.old)
+    }
+{
+    let out_len = out_re.len();
+    let mut k: usize = 0;
+    'vec8: while k + 8 <= new_len {
+        let ar = load_f32x8(in_re, k);
+        let ai = load_f32x8(in_im, k);
+        let br = load_f32x8(flt_re, k);
+        let bi = load_f32x8(flt_im, k);
+        store_f32x8(out_re, k, cmul_re_f32x8(ar, ai, br, bi));
+        store_f32x8(out_im, k, cmul_im_f32x8(ar, ai, br, bi));
+        k += 8;
+    }
+    'mul: while k < new_len {
+        let ar = in_re[k];
+        let ai = in_im[k];
+        let br = flt_re[k];
+        let bi = flt_im[k];
+        out_re[k] = sub32(mul32(ar, br), mul32(ai, bi));
+        out_im[k] = add32(mul32(ar, bi), mul32(ai, br));
+        k += 1;
+    }
+    let vz = f32x8::splat(0.0_f32);
+    'z8: while k + 8 <= out_len {
+        store_f32x8(out_re, k, vz);
+        store_f32x8(out_im, k, vz);
+        k += 8;
+    }
+    'zero: while k < out_len {
+        out_re[k] = 0.0_f32;
+        out_im[k] = 0.0_f32;
+        k += 1;
+    }
+}
+
+#[inline(never)]
+pub fn opt_fft_ola_f64(
+    output_buf: &[f64],
+    overlap: &mut [f64],
+    wave_out: &mut [f64],
+    n_out: usize,
+)
+    requires bounds {
+        (n_out ≤ 100000000)
+        × (2 * n_out ≤ length output_buf.now)
+        × (n_out ≤ length overlap.old)
+        × (n_out ≤ length wave_out.old)
+    }
+    ensures kept {
+        (length overlap.new ≡ length overlap.old)
+        × (length wave_out.new ≡ length wave_out.old)
+    }
+{
+    let vz = f64x4::splat(0.0_f64);
+    let mut n: usize = 0;
+    'vec4: while n + 4 <= n_out {
+        let ob = load_f64x4(output_buf, n);
+        let ov = load_f64x4(overlap, n);
+        store_f64x4(wave_out, n, ola_canon_f64x4(ob, ov, vz));
+        store_f64x4(overlap, n, load_f64x4(output_buf, n_out + n));
+        n += 4;
+    }
+    'ola: while n < n_out {
+        let v = add64(output_buf[n], overlap[n]);
+        wave_out[n] = add64(v, 0.0_f64);
+        overlap[n] = output_buf[n_out + n];
+        n += 1;
+    }
+}
+
+#[inline(never)]
+pub fn opt_fft_ola_f32(
+    output_buf: &[f32],
+    overlap: &mut [f32],
+    wave_out: &mut [f32],
+    n_out: usize,
+)
+    requires bounds {
+        (n_out ≤ 100000000)
+        × (2 * n_out ≤ length output_buf.now)
+        × (n_out ≤ length overlap.old)
+        × (n_out ≤ length wave_out.old)
+    }
+    ensures kept {
+        (length overlap.new ≡ length overlap.old)
+        × (length wave_out.new ≡ length wave_out.old)
+    }
+{
+    let vz = f32x8::splat(0.0_f32);
+    let mut n: usize = 0;
+    'vec8: while n + 8 <= n_out {
+        let ob = load_f32x8(output_buf, n);
+        let ov = load_f32x8(overlap, n);
+        store_f32x8(wave_out, n, ola_canon_f32x8(ob, ov, vz));
+        store_f32x8(overlap, n, load_f32x8(output_buf, n_out + n));
+        n += 8;
+    }
+    'ola: while n < n_out {
+        let v = add32(output_buf[n], overlap[n]);
+        wave_out[n] = add32(v, 0.0_f32);
+        overlap[n] = output_buf[n_out + n];
+        n += 1;
+    }
+}
+
+#[inline(never)]
+pub fn opt_real_fft_fwd_unpack_f64(
+    work_re: &[f64],
+    work_im: &[f64],
+    tw_re: &[f64],
+    tw_im: &[f64],
+    out_re: &mut [f64],
+    out_im: &mut [f64],
+    half: usize,
+)
+    requires bounds {
+        (1 ≤ half)
+        × (half ≤ 100000000)
+        × (half ≤ length work_re.now)
+        × (half ≤ length work_im.now)
+        × (half ≤ length tw_re.now)
+        × (half ≤ length tw_im.now)
+        × (half + 1 ≤ length out_re.old)
+        × (half + 1 ≤ length out_im.old)
+    }
+    ensures kept {
+        (length out_re.new ≡ length out_re.old)
+        × (length out_im.new ≡ length out_im.old)
+    }
+{
+    let z0r = work_re[0];
+    let z0i = work_im[0];
+    out_re[0] = add64(z0r, z0i);
+    out_im[0] = 0.0_f64;
+    out_re[half] = sub64(z0r, z0i);
+    out_im[half] = 0.0_f64;
+
+    let vh = f64x4::splat(0.5_f64);
+    let vmh = f64x4::splat(-0.5_f64);
+    let mut k: usize = 1;
+    'vec4: while k + 4 <= half {
+        let zkr = load_f64x4(work_re, k);
+        let zki = load_f64x4(work_im, k);
+        let rev_off = half - k - 3;
+        let znr = rev_f64x4(load_f64x4(work_re, rev_off));
+        let zni = -rev_f64x4(load_f64x4(work_im, rev_off));
+        let ev_r = vh * (zkr + znr);
+        let ev_i = vh * (zki + zni);
+        let df_r = zkr - znr;
+        let df_i = zki - zni;
+        let od_r = vh * df_i;
+        let od_i = vmh * df_r;
+        let tr = load_f64x4(tw_re, k);
+        let ti = load_f64x4(tw_im, k);
+        let to_r = cmul_re_f64x4(od_r, od_i, tr, ti);
+        let to_i = cmul_im_f64x4(od_r, od_i, tr, ti);
+        store_f64x4(out_re, k, ev_r + to_r);
+        store_f64x4(out_im, k, ev_i + to_i);
+        k += 4;
+    }
+    'unp: while k < half {
+        let zkr = work_re[k];
+        let zki = work_im[k];
+        let znr = work_re[half - k];
+        let zni = neg64(work_im[half - k]);
+        let ev_r = mul64(0.5_f64, add64(zkr, znr));
+        let ev_i = mul64(0.5_f64, add64(zki, zni));
+        let df_r = sub64(zkr, znr);
+        let df_i = sub64(zki, zni);
+        let od_r = mul64(0.5_f64, df_i);
+        let od_i = mul64(-0.5_f64, df_r);
+        let tr = tw_re[k];
+        let ti = tw_im[k];
+        let to_r = sub64(mul64(od_r, tr), mul64(od_i, ti));
+        let to_i = add64(mul64(od_r, ti), mul64(od_i, tr));
+        out_re[k] = add64(ev_r, to_r);
+        out_im[k] = add64(ev_i, to_i);
+        k += 1;
+    }
+}
+
+#[inline(never)]
+pub fn opt_real_fft_fwd_unpack_f32(
+    work_re: &[f32],
+    work_im: &[f32],
+    tw_re: &[f32],
+    tw_im: &[f32],
+    out_re: &mut [f32],
+    out_im: &mut [f32],
+    half: usize,
+)
+    requires bounds {
+        (1 ≤ half)
+        × (half ≤ 100000000)
+        × (half ≤ length work_re.now)
+        × (half ≤ length work_im.now)
+        × (half ≤ length tw_re.now)
+        × (half ≤ length tw_im.now)
+        × (half + 1 ≤ length out_re.old)
+        × (half + 1 ≤ length out_im.old)
+    }
+    ensures kept {
+        (length out_re.new ≡ length out_re.old)
+        × (length out_im.new ≡ length out_im.old)
+    }
+{
+    let z0r = work_re[0];
+    let z0i = work_im[0];
+    out_re[0] = add32(z0r, z0i);
+    out_im[0] = 0.0_f32;
+    out_re[half] = sub32(z0r, z0i);
+    out_im[half] = 0.0_f32;
+
+    let vh = f32x8::splat(0.5_f32);
+    let vmh = f32x8::splat(-0.5_f32);
+    let mut k: usize = 1;
+    'vec8: while k + 8 <= half {
+        let zkr = load_f32x8(work_re, k);
+        let zki = load_f32x8(work_im, k);
+        let rev_off = half - k - 7;
+        let znr = rev_f32x8(load_f32x8(work_re, rev_off));
+        let zni = -rev_f32x8(load_f32x8(work_im, rev_off));
+        let ev_r = vh * (zkr + znr);
+        let ev_i = vh * (zki + zni);
+        let df_r = zkr - znr;
+        let df_i = zki - zni;
+        let od_r = vh * df_i;
+        let od_i = vmh * df_r;
+        let tr = load_f32x8(tw_re, k);
+        let ti = load_f32x8(tw_im, k);
+        let to_r = cmul_re_f32x8(od_r, od_i, tr, ti);
+        let to_i = cmul_im_f32x8(od_r, od_i, tr, ti);
+        store_f32x8(out_re, k, ev_r + to_r);
+        store_f32x8(out_im, k, ev_i + to_i);
+        k += 8;
+    }
+    'unp: while k < half {
+        let zkr = work_re[k];
+        let zki = work_im[k];
+        let znr = work_re[half - k];
+        let zni = neg32(work_im[half - k]);
+        let ev_r = mul32(0.5_f32, add32(zkr, znr));
+        let ev_i = mul32(0.5_f32, add32(zki, zni));
+        let df_r = sub32(zkr, znr);
+        let df_i = sub32(zki, zni);
+        let od_r = mul32(0.5_f32, df_i);
+        let od_i = mul32(-0.5_f32, df_r);
+        let tr = tw_re[k];
+        let ti = tw_im[k];
+        let to_r = sub32(mul32(od_r, tr), mul32(od_i, ti));
+        let to_i = add32(mul32(od_r, ti), mul32(od_i, tr));
+        out_re[k] = add32(ev_r, to_r);
+        out_im[k] = add32(ev_i, to_i);
+        k += 1;
+    }
+}
+
+#[inline(never)]
+pub fn opt_real_fft_inv_pack_f64(
+    in_re: &[f64],
+    in_im: &[f64],
+    tw_re: &[f64],
+    tw_im: &[f64],
+    work_re: &mut [f64],
+    work_im: &mut [f64],
+    half: usize,
+)
+    requires bounds {
+        (1 ≤ half)
+        × (half ≤ 100000000)
+        × (half + 1 ≤ length in_re.now)
+        × (half + 1 ≤ length in_im.now)
+        × (half ≤ length tw_re.now)
+        × (half ≤ length tw_im.now)
+        × (half ≤ length work_re.old)
+        × (half ≤ length work_im.old)
+    }
+    ensures kept {
+        (length work_re.new ≡ length work_re.old)
+        × (length work_im.new ≡ length work_im.old)
+    }
+{
+    let x0 = in_re[0];
+    let xh = in_re[half];
+    work_re[0] = add64(x0, xh);
+    work_im[0] = sub64(x0, xh);
+
+    let mut k: usize = 1;
+    'vec4: while k + 4 <= half {
+        let xkr = load_f64x4(in_re, k);
+        let xki = load_f64x4(in_im, k);
+        let rev_off = half - k - 3;
+        let xnr = rev_f64x4(load_f64x4(in_re, rev_off));
+        let xni = -rev_f64x4(load_f64x4(in_im, rev_off));
+        let ev_r = xkr + xnr;
+        let ev_i = xki + xni;
+        let df_r = xkr - xnr;
+        let df_i = xki - xni;
+        let tr = load_f64x4(tw_re, k);
+        let ti = load_f64x4(tw_im, k);
+        let td_r = cmul_re_f64x4(df_r, df_i, tr, ti);
+        let td_i = cmul_im_f64x4(df_r, df_i, tr, ti);
+        store_f64x4(work_re, k, ev_r + (-td_i));
+        store_f64x4(work_im, k, ev_i + td_r);
+        k += 4;
+    }
+    'pck: while k < half {
+        let xkr = in_re[k];
+        let xki = in_im[k];
+        let xnr = in_re[half - k];
+        let xni = neg64(in_im[half - k]);
+        let ev_r = add64(xkr, xnr);
+        let ev_i = add64(xki, xni);
+        let df_r = sub64(xkr, xnr);
+        let df_i = sub64(xki, xni);
+        let tr = tw_re[k];
+        let ti = tw_im[k];
+        let td_r = sub64(mul64(df_r, tr), mul64(df_i, ti));
+        let td_i = add64(mul64(df_r, ti), mul64(df_i, tr));
+        work_re[k] = add64(ev_r, neg64(td_i));
+        work_im[k] = add64(ev_i, td_r);
+        k += 1;
+    }
+}
+
+#[inline(never)]
+pub fn opt_real_fft_inv_pack_f32(
+    in_re: &[f32],
+    in_im: &[f32],
+    tw_re: &[f32],
+    tw_im: &[f32],
+    work_re: &mut [f32],
+    work_im: &mut [f32],
+    half: usize,
+)
+    requires bounds {
+        (1 ≤ half)
+        × (half ≤ 100000000)
+        × (half + 1 ≤ length in_re.now)
+        × (half + 1 ≤ length in_im.now)
+        × (half ≤ length tw_re.now)
+        × (half ≤ length tw_im.now)
+        × (half ≤ length work_re.old)
+        × (half ≤ length work_im.old)
+    }
+    ensures kept {
+        (length work_re.new ≡ length work_re.old)
+        × (length work_im.new ≡ length work_im.old)
+    }
+{
+    let x0 = in_re[0];
+    let xh = in_re[half];
+    work_re[0] = add32(x0, xh);
+    work_im[0] = sub32(x0, xh);
+
+    let mut k: usize = 1;
+    'vec8: while k + 8 <= half {
+        let xkr = load_f32x8(in_re, k);
+        let xki = load_f32x8(in_im, k);
+        let rev_off = half - k - 7;
+        let xnr = rev_f32x8(load_f32x8(in_re, rev_off));
+        let xni = -rev_f32x8(load_f32x8(in_im, rev_off));
+        let ev_r = xkr + xnr;
+        let ev_i = xki + xni;
+        let df_r = xkr - xnr;
+        let df_i = xki - xni;
+        let tr = load_f32x8(tw_re, k);
+        let ti = load_f32x8(tw_im, k);
+        let td_r = cmul_re_f32x8(df_r, df_i, tr, ti);
+        let td_i = cmul_im_f32x8(df_r, df_i, tr, ti);
+        store_f32x8(work_re, k, ev_r + (-td_i));
+        store_f32x8(work_im, k, ev_i + td_r);
+        k += 8;
+    }
+    'pck: while k < half {
+        let xkr = in_re[k];
+        let xki = in_im[k];
+        let xnr = in_re[half - k];
+        let xni = neg32(in_im[half - k]);
+        let ev_r = add32(xkr, xnr);
+        let ev_i = add32(xki, xni);
+        let df_r = sub32(xkr, xnr);
+        let df_i = sub32(xki, xni);
+        let tr = tw_re[k];
+        let ti = tw_im[k];
+        let td_r = sub32(mul32(df_r, tr), mul32(df_i, ti));
+        let td_i = add32(mul32(df_r, ti), mul32(df_i, tr));
+        work_re[k] = add32(ev_r, neg32(td_i));
+        work_im[k] = add32(ev_i, td_r);
+        k += 1;
+    }
+}
+
+// ============================================================================
+// 5. AVX2 Split-Complex Mixed-Radix FFT (radices 2, 3, 4, 5, 7 — f64x4 & f32x8)
+// ============================================================================
+
+#[inline(always)]
+fn cmul64(ar: f64, ai: f64, br: f64, bi: f64) -> (f64, f64) {
+    (sub64(mul64(ar, br), mul64(ai, bi)), add64(mul64(ar, bi), mul64(ai, br)))
+}
+
+#[inline(never)]
+fn opt_stage_r2_f64(
+    n: usize,
+    m: usize,
+    qm: usize,
+    tw_off: usize,
+    tw_re: &[f64],
+    tw_im: &[f64],
+    src_re: &[f64],
+    src_im: &[f64],
+    dst_re: &mut [f64],
+    dst_im: &mut [f64],
+)
+    requires bounds {
+        (1 ≤ m)
+        × (2 * qm ≡ n)
+        × (n ≤ length src_re.now)
+        × (n ≤ length src_im.now)
+        × (n ≤ length dst_re.old)
+        × (n ≤ length dst_im.old)
+        × (tw_off + m ≤ length tw_re.now)
+        × (tw_off + m ≤ length tw_im.now)
+    }
+    ensures kept {
+        (length dst_re.new ≡ length dst_re.old)
+        × (length dst_im.new ≡ length dst_im.old)
+    }
+{
+    let rm = 2 * m;
+    let mut i_t: usize = 0;
+    let mut o_t: usize = 0;
+    'tl: while i_t + m <= qm && o_t + rm <= n {
+        let a_r = src_re[i_t];
+        let a_i = src_im[i_t];
+        let b_r = src_re[i_t + qm];
+        let b_i = src_im[i_t + qm];
+        dst_re[o_t] = add64(a_r, b_r);
+        dst_im[o_t] = add64(a_i, b_i);
+        dst_re[o_t + m] = sub64(a_r, b_r);
+        dst_im[o_t + m] = sub64(a_i, b_i);
+
+        let mut k: usize = 1;
+        'kv: while k + 4 <= m {
+            let i0 = i_t + k;
+            let o0 = o_t + k;
+            let ar = load_f64x4(src_re, i0);
+            let ai = load_f64x4(src_im, i0);
+            let sr = load_f64x4(src_re, i0 + qm);
+            let si = load_f64x4(src_im, i0 + qm);
+            let tr = load_f64x4(tw_re, tw_off + k);
+            let ti = load_f64x4(tw_im, tw_off + k);
+            let br = cmul_re_f64x4(sr, si, tr, ti);
+            let bi = cmul_im_f64x4(sr, si, tr, ti);
+            store_f64x4(dst_re, o0, ar + br);
+            store_f64x4(dst_im, o0, ai + bi);
+            store_f64x4(dst_re, o0 + m, ar - br);
+            store_f64x4(dst_im, o0 + m, ai - bi);
+            k += 4;
+        }
+        'kl: while k < m {
+            let a_r = src_re[i_t + k];
+            let a_i = src_im[i_t + k];
+            let (b_r, b_i) = cmul64(src_re[i_t + k + qm], src_im[i_t + k + qm], tw_re[tw_off + k], tw_im[tw_off + k]);
+            dst_re[o_t + k] = add64(a_r, b_r);
+            dst_im[o_t + k] = add64(a_i, b_i);
+            dst_re[o_t + k + m] = sub64(a_r, b_r);
+            dst_im[o_t + k + m] = sub64(a_i, b_i);
+            k += 1;
+        }
+        i_t += m;
+        o_t += rm;
+    }
+}
+
+#[inline(never)]
+fn opt_stage_r4_f64(
+    n: usize,
+    m: usize,
+    qm: usize,
+    s4: f64,
+    tw_off: usize,
+    tw_re: &[f64],
+    tw_im: &[f64],
+    src_re: &[f64],
+    src_im: &[f64],
+    dst_re: &mut [f64],
+    dst_im: &mut [f64],
+)
+    requires bounds {
+        (1 ≤ m)
+        × (4 * qm ≡ n)
+        × (n ≤ length src_re.now)
+        × (n ≤ length src_im.now)
+        × (n ≤ length dst_re.old)
+        × (n ≤ length dst_im.old)
+        × (tw_off + 3 * m ≤ length tw_re.now)
+        × (tw_off + 3 * m ≤ length tw_im.now)
+    }
+    ensures kept {
+        (length dst_re.new ≡ length dst_re.old)
+        × (length dst_im.new ≡ length dst_im.old)
+    }
+{
+    let rm = 4 * m;
+    let qm2 = 2 * qm;
+    let qm3 = 3 * qm;
+    let m2 = 2 * m;
+    let m3 = 3 * m;
+    let vs4 = f64x4::splat(s4);
+    let mut i_t: usize = 0;
+    let mut o_t: usize = 0;
+    'tl: while i_t + m <= qm && o_t + rm <= n {
+        // k = 0: tw = 1
+        let x0r = src_re[i_t];
+        let x0i = src_im[i_t];
+        let x1r = src_re[i_t + qm];
+        let x1i = src_im[i_t + qm];
+        let x2r = src_re[i_t + qm2];
+        let x2i = src_im[i_t + qm2];
+        let x3r = src_re[i_t + qm3];
+        let x3i = src_im[i_t + qm3];
+        let t0r = add64(x0r, x2r);
+        let t0i = add64(x0i, x2i);
+        let t1r = sub64(x0r, x2r);
+        let t1i = sub64(x0i, x2i);
+        let t2r = add64(x1r, x3r);
+        let t2i = add64(x1i, x3i);
+        let t3r = sub64(x1r, x3r);
+        let t3i = sub64(x1i, x3i);
+        dst_re[o_t] = add64(t0r, t2r);
+        dst_im[o_t] = add64(t0i, t2i);
+        dst_re[o_t + m] = sub64(t1r, mul64(s4, t3i));
+        dst_im[o_t + m] = add64(t1i, mul64(s4, t3r));
+        dst_re[o_t + m2] = sub64(t0r, t2r);
+        dst_im[o_t + m2] = sub64(t0i, t2i);
+        dst_re[o_t + m3] = add64(t1r, mul64(s4, t3i));
+        dst_im[o_t + m3] = sub64(t1i, mul64(s4, t3r));
+
+        let mut k: usize = 1;
+        'kv: while k + 4 <= m {
+            let i0 = i_t + k;
+            let o0 = o_t + k;
+            let vx0r = load_f64x4(src_re, i0);
+            let vx0i = load_f64x4(src_im, i0);
+            let s1r = load_f64x4(src_re, i0 + qm);
+            let s1i = load_f64x4(src_im, i0 + qm);
+            let tw1r = load_f64x4(tw_re, tw_off + k);
+            let tw1i = load_f64x4(tw_im, tw_off + k);
+            let vx1r = cmul_re_f64x4(s1r, s1i, tw1r, tw1i);
+            let vx1i = cmul_im_f64x4(s1r, s1i, tw1r, tw1i);
+            let s2r = load_f64x4(src_re, i0 + qm2);
+            let s2i = load_f64x4(src_im, i0 + qm2);
+            let tw2r = load_f64x4(tw_re, tw_off + m + k);
+            let tw2i = load_f64x4(tw_im, tw_off + m + k);
+            let vx2r = cmul_re_f64x4(s2r, s2i, tw2r, tw2i);
+            let vx2i = cmul_im_f64x4(s2r, s2i, tw2r, tw2i);
+            let s3r = load_f64x4(src_re, i0 + qm3);
+            let s3i = load_f64x4(src_im, i0 + qm3);
+            let tw3r = load_f64x4(tw_re, tw_off + m2 + k);
+            let tw3i = load_f64x4(tw_im, tw_off + m2 + k);
+            let vx3r = cmul_re_f64x4(s3r, s3i, tw3r, tw3i);
+            let vx3i = cmul_im_f64x4(s3r, s3i, tw3r, tw3i);
+
+            let vt0r = vx0r + vx2r;
+            let vt0i = vx0i + vx2i;
+            let vt1r = vx0r - vx2r;
+            let vt1i = vx0i - vx2i;
+            let vt2r = vx1r + vx3r;
+            let vt2i = vx1i + vx3i;
+            let vt3r = vx1r - vx3r;
+            let vt3i = vx1i - vx3i;
+            let st3i = vs4 * vt3i;
+            let st3r = vs4 * vt3r;
+
+            store_f64x4(dst_re, o0, vt0r + vt2r);
+            store_f64x4(dst_im, o0, vt0i + vt2i);
+            store_f64x4(dst_re, o0 + m, vt1r - st3i);
+            store_f64x4(dst_im, o0 + m, vt1i + st3r);
+            store_f64x4(dst_re, o0 + m2, vt0r - vt2r);
+            store_f64x4(dst_im, o0 + m2, vt0i - vt2i);
+            store_f64x4(dst_re, o0 + m3, vt1r + st3i);
+            store_f64x4(dst_im, o0 + m3, vt1i - st3r);
+            k += 4;
+        }
+        'kl: while k < m {
+            let i0 = i_t + k;
+            let o0 = o_t + k;
+            let x0r = src_re[i0];
+            let x0i = src_im[i0];
+            let (x1r, x1i) = cmul64(src_re[i0 + qm], src_im[i0 + qm], tw_re[tw_off + k], tw_im[tw_off + k]);
+            let (x2r, x2i) = cmul64(src_re[i0 + qm2], src_im[i0 + qm2], tw_re[tw_off + m + k], tw_im[tw_off + m + k]);
+            let (x3r, x3i) = cmul64(src_re[i0 + qm3], src_im[i0 + qm3], tw_re[tw_off + m2 + k], tw_im[tw_off + m2 + k]);
+            let t0r = add64(x0r, x2r);
+            let t0i = add64(x0i, x2i);
+            let t1r = sub64(x0r, x2r);
+            let t1i = sub64(x0i, x2i);
+            let t2r = add64(x1r, x3r);
+            let t2i = add64(x1i, x3i);
+            let t3r = sub64(x1r, x3r);
+            let t3i = sub64(x1i, x3i);
+            dst_re[o0] = add64(t0r, t2r);
+            dst_im[o0] = add64(t0i, t2i);
+            dst_re[o0 + m] = sub64(t1r, mul64(s4, t3i));
+            dst_im[o0 + m] = add64(t1i, mul64(s4, t3r));
+            dst_re[o0 + m2] = sub64(t0r, t2r);
+            dst_im[o0 + m2] = sub64(t0i, t2i);
+            dst_re[o0 + m3] = add64(t1r, mul64(s4, t3i));
+            dst_im[o0 + m3] = sub64(t1i, mul64(s4, t3r));
+            k += 1;
+        }
+        i_t += m;
+        o_t += rm;
+    }
+}
+
+#[inline(never)]
+fn opt_stage_r3_f64(
+    n: usize,
+    m: usize,
+    qm: usize,
+    cr: f64,
+    ci: f64,
+    tw_off: usize,
+    tw_re: &[f64],
+    tw_im: &[f64],
+    src_re: &[f64],
+    src_im: &[f64],
+    dst_re: &mut [f64],
+    dst_im: &mut [f64],
+)
+    requires bounds {
+        (1 ≤ m)
+        × (3 * qm ≡ n)
+        × (n ≤ length src_re.now)
+        × (n ≤ length src_im.now)
+        × (n ≤ length dst_re.old)
+        × (n ≤ length dst_im.old)
+        × (tw_off + 2 * m ≤ length tw_re.now)
+        × (tw_off + 2 * m ≤ length tw_im.now)
+    }
+    ensures kept {
+        (length dst_re.new ≡ length dst_re.old)
+        × (length dst_im.new ≡ length dst_im.old)
+    }
+{
+    let rm = 3 * m;
+    let qm2 = 2 * qm;
+    let m2 = 2 * m;
+    let vcr = f64x4::splat(cr);
+    let vci = f64x4::splat(ci);
+    let vmci = f64x4::splat(neg64(ci));
+    let mut i_t: usize = 0;
+    let mut o_t: usize = 0;
+    'tl: while i_t + m <= qm && o_t + rm <= n {
+        let x0r = src_re[i_t];
+        let x0i = src_im[i_t];
+        let x1r = src_re[i_t + qm];
+        let x1i = src_im[i_t + qm];
+        let x2r = src_re[i_t + qm2];
+        let x2i = src_im[i_t + qm2];
+        let sum_r = add64(x1r, x2r);
+        let sum_i = add64(x1i, x2i);
+        let dif_r = sub64(x1r, x2r);
+        let dif_i = sub64(x1i, x2i);
+        let m_r = add64(x0r, mul64(cr, sum_r));
+        let m_i = add64(x0i, mul64(cr, sum_i));
+        let s_r = mul64(neg64(ci), dif_i);
+        let s_i = mul64(ci, dif_r);
+        dst_re[o_t] = add64(x0r, sum_r);
+        dst_im[o_t] = add64(x0i, sum_i);
+        dst_re[o_t + m] = add64(m_r, s_r);
+        dst_im[o_t + m] = add64(m_i, s_i);
+        dst_re[o_t + m2] = sub64(m_r, s_r);
+        dst_im[o_t + m2] = sub64(m_i, s_i);
+
+        let mut k: usize = 1;
+        'kv: while k + 4 <= m {
+            let i0 = i_t + k;
+            let o0 = o_t + k;
+            let vx0r = load_f64x4(src_re, i0);
+            let vx0i = load_f64x4(src_im, i0);
+            let s1r = load_f64x4(src_re, i0 + qm);
+            let s1i = load_f64x4(src_im, i0 + qm);
+            let tw1r = load_f64x4(tw_re, tw_off + k);
+            let tw1i = load_f64x4(tw_im, tw_off + k);
+            let vx1r = cmul_re_f64x4(s1r, s1i, tw1r, tw1i);
+            let vx1i = cmul_im_f64x4(s1r, s1i, tw1r, tw1i);
+            let s2r = load_f64x4(src_re, i0 + qm2);
+            let s2i = load_f64x4(src_im, i0 + qm2);
+            let tw2r = load_f64x4(tw_re, tw_off + m + k);
+            let tw2i = load_f64x4(tw_im, tw_off + m + k);
+            let vx2r = cmul_re_f64x4(s2r, s2i, tw2r, tw2i);
+            let vx2i = cmul_im_f64x4(s2r, s2i, tw2r, tw2i);
+
+            let vsum_r = vx1r + vx2r;
+            let vsum_i = vx1i + vx2i;
+            let vdif_r = vx1r - vx2r;
+            let vdif_i = vx1i - vx2i;
+            let vm_r = vx0r + vcr * vsum_r;
+            let vm_i = vx0i + vcr * vsum_i;
+            let vs_r = vmci * vdif_i;
+            let vs_i = vci * vdif_r;
+
+            store_f64x4(dst_re, o0, vx0r + vsum_r);
+            store_f64x4(dst_im, o0, vx0i + vsum_i);
+            store_f64x4(dst_re, o0 + m, vm_r + vs_r);
+            store_f64x4(dst_im, o0 + m, vm_i + vs_i);
+            store_f64x4(dst_re, o0 + m2, vm_r - vs_r);
+            store_f64x4(dst_im, o0 + m2, vm_i - vs_i);
+            k += 4;
+        }
+        'kl: while k < m {
+            let i0 = i_t + k;
+            let o0 = o_t + k;
+            let x0r = src_re[i0];
+            let x0i = src_im[i0];
+            let (x1r, x1i) = cmul64(src_re[i0 + qm], src_im[i0 + qm], tw_re[tw_off + k], tw_im[tw_off + k]);
+            let (x2r, x2i) = cmul64(src_re[i0 + qm2], src_im[i0 + qm2], tw_re[tw_off + m + k], tw_im[tw_off + m + k]);
+            let sum_r = add64(x1r, x2r);
+            let sum_i = add64(x1i, x2i);
+            let dif_r = sub64(x1r, x2r);
+            let dif_i = sub64(x1i, x2i);
+            let m_r = add64(x0r, mul64(cr, sum_r));
+            let m_i = add64(x0i, mul64(cr, sum_i));
+            let s_r = mul64(neg64(ci), dif_i);
+            let s_i = mul64(ci, dif_r);
+            dst_re[o0] = add64(x0r, sum_r);
+            dst_im[o0] = add64(x0i, sum_i);
+            dst_re[o0 + m] = add64(m_r, s_r);
+            dst_im[o0 + m] = add64(m_i, s_i);
+            dst_re[o0 + m2] = sub64(m_r, s_r);
+            dst_im[o0 + m2] = sub64(m_i, s_i);
+            k += 1;
+        }
+        i_t += m;
+        o_t += rm;
+    }
+}
+
+#[inline(never)]
+fn opt_stage_r5_f64(
+    n: usize,
+    m: usize,
+    qm: usize,
+    c1r: f64,
+    c1i: f64,
+    c2r: f64,
+    c2i: f64,
+    tw_off: usize,
+    tw_re: &[f64],
+    tw_im: &[f64],
+    src_re: &[f64],
+    src_im: &[f64],
+    dst_re: &mut [f64],
+    dst_im: &mut [f64],
+)
+    requires bounds {
+        (1 ≤ m)
+        × (5 * qm ≡ n)
+        × (n ≤ length src_re.now)
+        × (n ≤ length src_im.now)
+        × (n ≤ length dst_re.old)
+        × (n ≤ length dst_im.old)
+        × (tw_off + 4 * m ≤ length tw_re.now)
+        × (tw_off + 4 * m ≤ length tw_im.now)
+    }
+    ensures kept {
+        (length dst_re.new ≡ length dst_re.old)
+        × (length dst_im.new ≡ length dst_im.old)
+    }
+{
+    let rm = 5 * m;
+    let qm2 = 2 * qm;
+    let qm3 = 3 * qm;
+    let qm4 = 4 * qm;
+    let m2 = 2 * m;
+    let m3 = 3 * m;
+    let m4 = 4 * m;
+    let vc1r = f64x4::splat(c1r);
+    let vc1i = f64x4::splat(c1i);
+    let vc2r = f64x4::splat(c2r);
+    let vc2i = f64x4::splat(c2i);
+    let mut i_t: usize = 0;
+    let mut o_t: usize = 0;
+    'tl: while i_t + m <= qm && o_t + rm <= n {
+        let x0r = src_re[i_t];
+        let x0i = src_im[i_t];
+        let x1r = src_re[i_t + qm];
+        let x1i = src_im[i_t + qm];
+        let x2r = src_re[i_t + qm2];
+        let x2i = src_im[i_t + qm2];
+        let x3r = src_re[i_t + qm3];
+        let x3i = src_im[i_t + qm3];
+        let x4r = src_re[i_t + qm4];
+        let x4i = src_im[i_t + qm4];
+        let s1r = add64(x1r, x4r);
+        let s1i = add64(x1i, x4i);
+        let d1r = sub64(x1r, x4r);
+        let d1i = sub64(x1i, x4i);
+        let s2r = add64(x2r, x3r);
+        let s2i = add64(x2i, x3i);
+        let d2r = sub64(x2r, x3r);
+        let d2i = sub64(x2i, x3i);
+        let m1r = add64(add64(x0r, mul64(c1r, s1r)), mul64(c2r, s2r));
+        let m1i = add64(add64(x0i, mul64(c1r, s1i)), mul64(c2r, s2i));
+        let m2r = add64(add64(x0r, mul64(c2r, s1r)), mul64(c1r, s2r));
+        let m2i = add64(add64(x0i, mul64(c2r, s1i)), mul64(c1r, s2i));
+        let i1r = neg64(add64(mul64(c1i, d1i), mul64(c2i, d2i)));
+        let i1i = add64(mul64(c1i, d1r), mul64(c2i, d2r));
+        let i2r = neg64(sub64(mul64(c2i, d1i), mul64(c1i, d2i)));
+        let i2i = sub64(mul64(c2i, d1r), mul64(c1i, d2r));
+        write_r5_f64(
+            dst_re, dst_im, o_t, m,
+            add64(add64(x0r, s1r), s2r), add64(add64(x0i, s1i), s2i),
+            add64(m1r, i1r), add64(m1i, i1i),
+            add64(m2r, i2r), add64(m2i, i2i),
+            sub64(m2r, i2r), sub64(m2i, i2i),
+            sub64(m1r, i1r), sub64(m1i, i1i),
+        );
+
+        let mut k: usize = 1;
+        'kv: while k + 4 <= m {
+            let i0 = i_t + k;
+            let o0 = o_t + k;
+            let vx0r = load_f64x4(src_re, i0);
+            let vx0i = load_f64x4(src_im, i0);
+            let sr1 = load_f64x4(src_re, i0 + qm);
+            let si1 = load_f64x4(src_im, i0 + qm);
+            let tw1r = load_f64x4(tw_re, tw_off + k);
+            let tw1i = load_f64x4(tw_im, tw_off + k);
+            let vx1r = cmul_re_f64x4(sr1, si1, tw1r, tw1i);
+            let vx1i = cmul_im_f64x4(sr1, si1, tw1r, tw1i);
+            let sr2 = load_f64x4(src_re, i0 + qm2);
+            let si2 = load_f64x4(src_im, i0 + qm2);
+            let tw2r = load_f64x4(tw_re, tw_off + m + k);
+            let tw2i = load_f64x4(tw_im, tw_off + m + k);
+            let vx2r = cmul_re_f64x4(sr2, si2, tw2r, tw2i);
+            let vx2i = cmul_im_f64x4(sr2, si2, tw2r, tw2i);
+            let sr3 = load_f64x4(src_re, i0 + qm3);
+            let si3 = load_f64x4(src_im, i0 + qm3);
+            let tw3r = load_f64x4(tw_re, tw_off + m2 + k);
+            let tw3i = load_f64x4(tw_im, tw_off + m2 + k);
+            let vx3r = cmul_re_f64x4(sr3, si3, tw3r, tw3i);
+            let vx3i = cmul_im_f64x4(sr3, si3, tw3r, tw3i);
+            let sr4 = load_f64x4(src_re, i0 + qm4);
+            let si4 = load_f64x4(src_im, i0 + qm4);
+            let tw4r = load_f64x4(tw_re, tw_off + m3 + k);
+            let tw4i = load_f64x4(tw_im, tw_off + m3 + k);
+            let vx4r = cmul_re_f64x4(sr4, si4, tw4r, tw4i);
+            let vx4i = cmul_im_f64x4(sr4, si4, tw4r, tw4i);
+
+            let vs1r = vx1r + vx4r;
+            let vs1i = vx1i + vx4i;
+            let vd1r = vx1r - vx4r;
+            let vd1i = vx1i - vx4i;
+            let vs2r = vx2r + vx3r;
+            let vs2i = vx2i + vx3i;
+            let vd2r = vx2r - vx3r;
+            let vd2i = vx2i - vx3i;
+
+            let vm1r = (vx0r + vc1r * vs1r) + vc2r * vs2r;
+            let vm1i = (vx0i + vc1r * vs1i) + vc2r * vs2i;
+            let vm2r = (vx0r + vc2r * vs1r) + vc1r * vs2r;
+            let vm2i = (vx0i + vc2r * vs1i) + vc1r * vs2i;
+
+            let vi1r = -(vc1i * vd1i + vc2i * vd2i);
+            let vi1i = vc1i * vd1r + vc2i * vd2r;
+            let vi2r = -(vc2i * vd1i - vc1i * vd2i);
+            let vi2i = vc2i * vd1r - vc1i * vd2r;
+
+            store_f64x4(dst_re, o0, (vx0r + vs1r) + vs2r);
+            store_f64x4(dst_im, o0, (vx0i + vs1i) + vs2i);
+            store_f64x4(dst_re, o0 + m, vm1r + vi1r);
+            store_f64x4(dst_im, o0 + m, vm1i + vi1i);
+            store_f64x4(dst_re, o0 + m2, vm2r + vi2r);
+            store_f64x4(dst_im, o0 + m2, vm2i + vi2i);
+            store_f64x4(dst_re, o0 + m3, vm2r - vi2r);
+            store_f64x4(dst_im, o0 + m3, vm2i - vi2i);
+            store_f64x4(dst_re, o0 + m4, vm1r - vi1r);
+            store_f64x4(dst_im, o0 + m4, vm1i - vi1i);
+            k += 4;
+        }
+        'kl: while k < m {
+            let i0 = i_t + k;
+            let o0 = o_t + k;
+            let x0r = src_re[i0];
+            let x0i = src_im[i0];
+            let (x1r, x1i) = cmul64(src_re[i0 + qm], src_im[i0 + qm], tw_re[tw_off + k], tw_im[tw_off + k]);
+            let (x2r, x2i) = cmul64(src_re[i0 + qm2], src_im[i0 + qm2], tw_re[tw_off + m + k], tw_im[tw_off + m + k]);
+            let (x3r, x3i) = cmul64(src_re[i0 + qm3], src_im[i0 + qm3], tw_re[tw_off + m2 + k], tw_im[tw_off + m2 + k]);
+            let (x4r, x4i) = cmul64(src_re[i0 + qm4], src_im[i0 + qm4], tw_re[tw_off + m3 + k], tw_im[tw_off + m3 + k]);
+            let s1r = add64(x1r, x4r);
+            let s1i = add64(x1i, x4i);
+            let d1r = sub64(x1r, x4r);
+            let d1i = sub64(x1i, x4i);
+            let s2r = add64(x2r, x3r);
+            let s2i = add64(x2i, x3i);
+            let d2r = sub64(x2r, x3r);
+            let d2i = sub64(x2i, x3i);
+            let m1r = add64(add64(x0r, mul64(c1r, s1r)), mul64(c2r, s2r));
+            let m1i = add64(add64(x0i, mul64(c1r, s1i)), mul64(c2r, s2i));
+            let m2r = add64(add64(x0r, mul64(c2r, s1r)), mul64(c1r, s2r));
+            let m2i = add64(add64(x0i, mul64(c2r, s1i)), mul64(c1r, s2i));
+            let i1r = neg64(add64(mul64(c1i, d1i), mul64(c2i, d2i)));
+            let i1i = add64(mul64(c1i, d1r), mul64(c2i, d2r));
+            let i2r = neg64(sub64(mul64(c2i, d1i), mul64(c1i, d2i)));
+            let i2i = sub64(mul64(c2i, d1r), mul64(c1i, d2r));
+            write_r5_f64(
+                dst_re, dst_im, o0, m,
+                add64(add64(x0r, s1r), s2r), add64(add64(x0i, s1i), s2i),
+                add64(m1r, i1r), add64(m1i, i1i),
+                add64(m2r, i2r), add64(m2i, i2i),
+                sub64(m2r, i2r), sub64(m2i, i2i),
+                sub64(m1r, i1r), sub64(m1i, i1i),
+            );
+            k += 1;
+        }
+        i_t += m;
+        o_t += rm;
+    }
+}
+
+#[inline(never)]
+fn opt_stage_r7_f64(
+    n: usize,
+    m: usize,
+    qm: usize,
+    c1r: f64,
+    c1i: f64,
+    c2r: f64,
+    c2i: f64,
+    c3r: f64,
+    c3i: f64,
+    tw_off: usize,
+    tw_re: &[f64],
+    tw_im: &[f64],
+    src_re: &[f64],
+    src_im: &[f64],
+    dst_re: &mut [f64],
+    dst_im: &mut [f64],
+)
+    requires bounds {
+        (1 ≤ m)
+        × (7 * qm ≡ n)
+        × (n ≤ length src_re.now)
+        × (n ≤ length src_im.now)
+        × (n ≤ length dst_re.old)
+        × (n ≤ length dst_im.old)
+        × (tw_off + 6 * m ≤ length tw_re.now)
+        × (tw_off + 6 * m ≤ length tw_im.now)
+    }
+    ensures kept {
+        (length dst_re.new ≡ length dst_re.old)
+        × (length dst_im.new ≡ length dst_im.old)
+    }
+{
+    let rm = 7 * m;
+    let qm2 = 2 * qm;
+    let qm3 = 3 * qm;
+    let qm4 = 4 * qm;
+    let qm5 = 5 * qm;
+    let qm6 = 6 * qm;
+    let m2 = 2 * m;
+    let m3 = 3 * m;
+    let m4 = 4 * m;
+    let m5 = 5 * m;
+    let m6 = 6 * m;
+    let vc1r = f64x4::splat(c1r);
+    let vc1i = f64x4::splat(c1i);
+    let vc2r = f64x4::splat(c2r);
+    let vc2i = f64x4::splat(c2i);
+    let vc3r = f64x4::splat(c3r);
+    let vc3i = f64x4::splat(c3i);
+    let mut i_t: usize = 0;
+    let mut o_t: usize = 0;
+    'tl: while i_t + m <= qm && o_t + rm <= n {
+        let x0r = src_re[i_t];
+        let x0i = src_im[i_t];
+        let x1r = src_re[i_t + qm];
+        let x1i = src_im[i_t + qm];
+        let x2r = src_re[i_t + qm2];
+        let x2i = src_im[i_t + qm2];
+        let x3r = src_re[i_t + qm3];
+        let x3i = src_im[i_t + qm3];
+        let x4r = src_re[i_t + qm4];
+        let x4i = src_im[i_t + qm4];
+        let x5r = src_re[i_t + qm5];
+        let x5i = src_im[i_t + qm5];
+        let x6r = src_re[i_t + qm6];
+        let x6i = src_im[i_t + qm6];
+        let s1r = add64(x1r, x6r);
+        let s1i = add64(x1i, x6i);
+        let d1r = sub64(x1r, x6r);
+        let d1i = sub64(x1i, x6i);
+        let s2r = add64(x2r, x5r);
+        let s2i = add64(x2i, x5i);
+        let d2r = sub64(x2r, x5r);
+        let d2i = sub64(x2i, x5i);
+        let s3r = add64(x3r, x4r);
+        let s3i = add64(x3i, x4i);
+        let d3r = sub64(x3r, x4r);
+        let d3i = sub64(x3i, x4i);
+        let m1r = add64(add64(add64(x0r, mul64(c1r, s1r)), mul64(c2r, s2r)), mul64(c3r, s3r));
+        let m1i = add64(add64(add64(x0i, mul64(c1r, s1i)), mul64(c2r, s2i)), mul64(c3r, s3i));
+        let m2r = add64(add64(add64(x0r, mul64(c2r, s1r)), mul64(c3r, s2r)), mul64(c1r, s3r));
+        let m2i = add64(add64(add64(x0i, mul64(c2r, s1i)), mul64(c3r, s2i)), mul64(c1r, s3i));
+        let m3r = add64(add64(add64(x0r, mul64(c3r, s1r)), mul64(c1r, s2r)), mul64(c2r, s3r));
+        let m3i = add64(add64(add64(x0i, mul64(c3r, s1i)), mul64(c1r, s2i)), mul64(c2r, s3i));
+        let i1r = neg64(add64(add64(mul64(c1i, d1i), mul64(c2i, d2i)), mul64(c3i, d3i)));
+        let i1i = add64(add64(mul64(c1i, d1r), mul64(c2i, d2r)), mul64(c3i, d3r));
+        let i2r = neg64(sub64(sub64(mul64(c2i, d1i), mul64(c3i, d2i)), mul64(c1i, d3i)));
+        let i2i = sub64(sub64(mul64(c2i, d1r), mul64(c3i, d2r)), mul64(c1i, d3r));
+        let i3r = neg64(add64(sub64(mul64(c3i, d1i), mul64(c1i, d2i)), mul64(c2i, d3i)));
+        let i3i = add64(sub64(mul64(c3i, d1r), mul64(c1i, d2r)), mul64(c2i, d3r));
+        write_r7_f64(
+            dst_re, dst_im, o_t, m,
+            add64(add64(add64(x0r, s1r), s2r), s3r), add64(add64(add64(x0i, s1i), s2i), s3i),
+            add64(m1r, i1r), add64(m1i, i1i),
+            add64(m2r, i2r), add64(m2i, i2i),
+            add64(m3r, i3r), add64(m3i, i3i),
+            sub64(m3r, i3r), sub64(m3i, i3i),
+            sub64(m2r, i2r), sub64(m2i, i2i),
+            sub64(m1r, i1r), sub64(m1i, i1i),
+        );
+
+        let mut k: usize = 1;
+        'kv: while k + 4 <= m {
+            let i0 = i_t + k;
+            let o0 = o_t + k;
+            let vx0r = load_f64x4(src_re, i0);
+            let vx0i = load_f64x4(src_im, i0);
+            let sr1 = load_f64x4(src_re, i0 + qm);
+            let si1 = load_f64x4(src_im, i0 + qm);
+            let tw1r = load_f64x4(tw_re, tw_off + k);
+            let tw1i = load_f64x4(tw_im, tw_off + k);
+            let vx1r = cmul_re_f64x4(sr1, si1, tw1r, tw1i);
+            let vx1i = cmul_im_f64x4(sr1, si1, tw1r, tw1i);
+            let sr2 = load_f64x4(src_re, i0 + qm2);
+            let si2 = load_f64x4(src_im, i0 + qm2);
+            let tw2r = load_f64x4(tw_re, tw_off + m + k);
+            let tw2i = load_f64x4(tw_im, tw_off + m + k);
+            let vx2r = cmul_re_f64x4(sr2, si2, tw2r, tw2i);
+            let vx2i = cmul_im_f64x4(sr2, si2, tw2r, tw2i);
+            let sr3 = load_f64x4(src_re, i0 + qm3);
+            let si3 = load_f64x4(src_im, i0 + qm3);
+            let tw3r = load_f64x4(tw_re, tw_off + m2 + k);
+            let tw3i = load_f64x4(tw_im, tw_off + m2 + k);
+            let vx3r = cmul_re_f64x4(sr3, si3, tw3r, tw3i);
+            let vx3i = cmul_im_f64x4(sr3, si3, tw3r, tw3i);
+            let sr4 = load_f64x4(src_re, i0 + qm4);
+            let si4 = load_f64x4(src_im, i0 + qm4);
+            let tw4r = load_f64x4(tw_re, tw_off + m3 + k);
+            let tw4i = load_f64x4(tw_im, tw_off + m3 + k);
+            let vx4r = cmul_re_f64x4(sr4, si4, tw4r, tw4i);
+            let vx4i = cmul_im_f64x4(sr4, si4, tw4r, tw4i);
+            let sr5 = load_f64x4(src_re, i0 + qm5);
+            let si5 = load_f64x4(src_im, i0 + qm5);
+            let tw5r = load_f64x4(tw_re, tw_off + m4 + k);
+            let tw5i = load_f64x4(tw_im, tw_off + m4 + k);
+            let vx5r = cmul_re_f64x4(sr5, si5, tw5r, tw5i);
+            let vx5i = cmul_im_f64x4(sr5, si5, tw5r, tw5i);
+            let sr6 = load_f64x4(src_re, i0 + qm6);
+            let si6 = load_f64x4(src_im, i0 + qm6);
+            let tw6r = load_f64x4(tw_re, tw_off + m5 + k);
+            let tw6i = load_f64x4(tw_im, tw_off + m5 + k);
+            let vx6r = cmul_re_f64x4(sr6, si6, tw6r, tw6i);
+            let vx6i = cmul_im_f64x4(sr6, si6, tw6r, tw6i);
+
+            let vs1r = vx1r + vx6r;
+            let vs1i = vx1i + vx6i;
+            let vd1r = vx1r - vx6r;
+            let vd1i = vx1i - vx6i;
+            let vs2r = vx2r + vx5r;
+            let vs2i = vx2i + vx5i;
+            let vd2r = vx2r - vx5r;
+            let vd2i = vx2i - vx5i;
+            let vs3r = vx3r + vx4r;
+            let vs3i = vx3i + vx4i;
+            let vd3r = vx3r - vx4r;
+            let vd3i = vx3i - vx4i;
+
+            let vm1r = ((vx0r + vc1r * vs1r) + vc2r * vs2r) + vc3r * vs3r;
+            let vm1i = ((vx0i + vc1r * vs1i) + vc2r * vs2i) + vc3r * vs3i;
+            let vm2r = ((vx0r + vc2r * vs1r) + vc3r * vs2r) + vc1r * vs3r;
+            let vm2i = ((vx0i + vc2r * vs1i) + vc3r * vs2i) + vc1r * vs3i;
+            let vm3r = ((vx0r + vc3r * vs1r) + vc1r * vs2r) + vc2r * vs3r;
+            let vm3i = ((vx0i + vc3r * vs1i) + vc1r * vs2i) + vc2r * vs3i;
+
+            let vi1r = -((vc1i * vd1i + vc2i * vd2i) + vc3i * vd3i);
+            let vi1i = (vc1i * vd1r + vc2i * vd2r) + vc3i * vd3r;
+            let vi2r = -((vc2i * vd1i - vc3i * vd2i) - vc1i * vd3i);
+            let vi2i = (vc2i * vd1r - vc3i * vd2r) - vc1i * vd3r;
+            let vi3r = -((vc3i * vd1i - vc1i * vd2i) + vc2i * vd3i);
+            let vi3i = (vc3i * vd1r - vc1i * vd2r) + vc2i * vd3r;
+
+            store_f64x4(dst_re, o0, ((vx0r + vs1r) + vs2r) + vs3r);
+            store_f64x4(dst_im, o0, ((vx0i + vs1i) + vs2i) + vs3i);
+            store_f64x4(dst_re, o0 + m, vm1r + vi1r);
+            store_f64x4(dst_im, o0 + m, vm1i + vi1i);
+            store_f64x4(dst_re, o0 + m2, vm2r + vi2r);
+            store_f64x4(dst_im, o0 + m2, vm2i + vi2i);
+            store_f64x4(dst_re, o0 + m3, vm3r + vi3r);
+            store_f64x4(dst_im, o0 + m3, vm3i + vi3i);
+            store_f64x4(dst_re, o0 + m4, vm3r - vi3r);
+            store_f64x4(dst_im, o0 + m4, vm3i - vi3i);
+            store_f64x4(dst_re, o0 + m5, vm2r - vi2r);
+            store_f64x4(dst_im, o0 + m5, vm2i - vi2i);
+            store_f64x4(dst_re, o0 + m6, vm1r - vi1r);
+            store_f64x4(dst_im, o0 + m6, vm1i - vi1i);
+            k += 4;
+        }
+        'kl: while k < m {
+            let i0 = i_t + k;
+            let o0 = o_t + k;
+            let x0r = src_re[i0];
+            let x0i = src_im[i0];
+            let (x1r, x1i) = cmul64(src_re[i0 + qm], src_im[i0 + qm], tw_re[tw_off + k], tw_im[tw_off + k]);
+            let (x2r, x2i) = cmul64(src_re[i0 + qm2], src_im[i0 + qm2], tw_re[tw_off + m + k], tw_im[tw_off + m + k]);
+            let (x3r, x3i) = cmul64(src_re[i0 + qm3], src_im[i0 + qm3], tw_re[tw_off + m2 + k], tw_im[tw_off + m2 + k]);
+            let (x4r, x4i) = cmul64(src_re[i0 + qm4], src_im[i0 + qm4], tw_re[tw_off + m3 + k], tw_im[tw_off + m3 + k]);
+            let (x5r, x5i) = cmul64(src_re[i0 + qm5], src_im[i0 + qm5], tw_re[tw_off + m4 + k], tw_im[tw_off + m4 + k]);
+            let (x6r, x6i) = cmul64(src_re[i0 + qm6], src_im[i0 + qm6], tw_re[tw_off + m5 + k], tw_im[tw_off + m5 + k]);
+            let s1r = add64(x1r, x6r);
+            let s1i = add64(x1i, x6i);
+            let d1r = sub64(x1r, x6r);
+            let d1i = sub64(x1i, x6i);
+            let s2r = add64(x2r, x5r);
+            let s2i = add64(x2i, x5i);
+            let d2r = sub64(x2r, x5r);
+            let d2i = sub64(x2i, x5i);
+            let s3r = add64(x3r, x4r);
+            let s3i = add64(x3i, x4i);
+            let d3r = sub64(x3r, x4r);
+            let d3i = sub64(x3i, x4i);
+            let m1r = add64(add64(add64(x0r, mul64(c1r, s1r)), mul64(c2r, s2r)), mul64(c3r, s3r));
+            let m1i = add64(add64(add64(x0i, mul64(c1r, s1i)), mul64(c2r, s2i)), mul64(c3r, s3i));
+            let m2r = add64(add64(add64(x0r, mul64(c2r, s1r)), mul64(c3r, s2r)), mul64(c1r, s3r));
+            let m2i = add64(add64(add64(x0i, mul64(c2r, s1i)), mul64(c3r, s2i)), mul64(c1r, s3i));
+            let m3r = add64(add64(add64(x0r, mul64(c3r, s1r)), mul64(c1r, s2r)), mul64(c2r, s3r));
+            let m3i = add64(add64(add64(x0i, mul64(c3r, s1i)), mul64(c1r, s2i)), mul64(c2r, s3i));
+            let i1r = neg64(add64(add64(mul64(c1i, d1i), mul64(c2i, d2i)), mul64(c3i, d3i)));
+            let i1i = add64(add64(mul64(c1i, d1r), mul64(c2i, d2r)), mul64(c3i, d3r));
+            let i2r = neg64(sub64(sub64(mul64(c2i, d1i), mul64(c3i, d2i)), mul64(c1i, d3i)));
+            let i2i = sub64(sub64(mul64(c2i, d1r), mul64(c3i, d2r)), mul64(c1i, d3r));
+            let i3r = neg64(add64(sub64(mul64(c3i, d1i), mul64(c1i, d2i)), mul64(c2i, d3i)));
+            let i3i = add64(sub64(mul64(c3i, d1r), mul64(c1i, d2r)), mul64(c2i, d3r));
+            write_r7_f64(
+                dst_re, dst_im, o0, m,
+                add64(add64(add64(x0r, s1r), s2r), s3r), add64(add64(add64(x0i, s1i), s2i), s3i),
+                add64(m1r, i1r), add64(m1i, i1i),
+                add64(m2r, i2r), add64(m2i, i2i),
+                add64(m3r, i3r), add64(m3i, i3i),
+                sub64(m3r, i3r), sub64(m3i, i3i),
+                sub64(m2r, i2r), sub64(m2i, i2i),
+                sub64(m1r, i1r), sub64(m1i, i1i),
+            );
+            k += 1;
+        }
+        i_t += m;
+        o_t += rm;
+    }
+}
+
+#[inline(never)]
+pub fn opt_cfft_mixed_radix_f64(
+    n: usize,
+    inverse: usize,
+    radices: &[usize],
+    ms: &[usize],
+    tw_offs: &[usize],
+    tw_re: &[f64],
+    tw_im: &[f64],
+    c_consts: &[f64],
+    data_re: &mut [f64],
+    data_im: &mut [f64],
+    scratch_re: &mut [f64],
+    scratch_im: &mut [f64],
+)
+    requires bounds {
+        (n ≤ 1048576)
+        × (n ≤ length data_re.old)
+        × (n ≤ length data_im.old)
+        × (n ≤ length scratch_re.old)
+        × (n ≤ length scratch_im.old)
+        × (length ms.now ≡ length radices.now)
+        × (length tw_offs.now ≡ length radices.now)
+        × (length tw_im.now ≡ length tw_re.now)
+        × (12 ≤ length c_consts.now)
+    }
+    ensures kept {
+        (length data_re.new ≡ length data_re.old)
+        × (length data_im.new ≡ length data_im.old)
+        × (length scratch_re.new ≡ length scratch_re.old)
+        × (length scratch_im.new ≡ length scratch_im.old)
+    }
+{
+    if n <= 1 {
+        return;
+    }
+    let n_stages = radices.len();
+    let s4 = if inverse != 0 { 1.0_f64 } else { -1.0_f64 };
+    let mut cur_in_data = true;
+    let mut st: usize = 0;
+    'stg: while st < n_stages {
+        let r = radices[st];
+        let m = ms[st];
+        let tw_off = tw_offs[st];
+        if m == 0 || m > n || r == 0 || r > 7 {
+            return;
+        }
+        let rm = r * m;
+        if rm == 0 || rm > n || n % rm != 0 {
+            return;
+        }
+        let qm = n / r;
+        let tw_need = (r - 1) * m;
+        if tw_off > tw_re.len() || tw_need > tw_re.len() - tw_off {
+            return;
+        }
+        if r == 2 {
+            if cur_in_data {
+                opt_stage_r2_f64(n, m, qm, tw_off, tw_re, tw_im, data_re, data_im, scratch_re, scratch_im);
+            } else {
+                opt_stage_r2_f64(n, m, qm, tw_off, tw_re, tw_im, scratch_re, scratch_im, data_re, data_im);
+            }
+        } else if r == 4 {
+            if cur_in_data {
+                opt_stage_r4_f64(n, m, qm, s4, tw_off, tw_re, tw_im, data_re, data_im, scratch_re, scratch_im);
+            } else {
+                opt_stage_r4_f64(n, m, qm, s4, tw_off, tw_re, tw_im, scratch_re, scratch_im, data_re, data_im);
+            }
+        } else if r == 3 {
+            if cur_in_data {
+                opt_stage_r3_f64(n, m, qm, c_consts[0], c_consts[1], tw_off, tw_re, tw_im, data_re, data_im, scratch_re, scratch_im);
+            } else {
+                opt_stage_r3_f64(n, m, qm, c_consts[0], c_consts[1], tw_off, tw_re, tw_im, scratch_re, scratch_im, data_re, data_im);
+            }
+        } else if r == 5 {
+            if cur_in_data {
+                opt_stage_r5_f64(n, m, qm, c_consts[2], c_consts[3], c_consts[4], c_consts[5], tw_off, tw_re, tw_im, data_re, data_im, scratch_re, scratch_im);
+            } else {
+                opt_stage_r5_f64(n, m, qm, c_consts[2], c_consts[3], c_consts[4], c_consts[5], tw_off, tw_re, tw_im, scratch_re, scratch_im, data_re, data_im);
+            }
+        } else if r == 7 {
+            if cur_in_data {
+                opt_stage_r7_f64(n, m, qm, c_consts[6], c_consts[7], c_consts[8], c_consts[9], c_consts[10], c_consts[11], tw_off, tw_re, tw_im, data_re, data_im, scratch_re, scratch_im);
+            } else {
+                opt_stage_r7_f64(n, m, qm, c_consts[6], c_consts[7], c_consts[8], c_consts[9], c_consts[10], c_consts[11], tw_off, tw_re, tw_im, scratch_re, scratch_im, data_re, data_im);
+            }
+        } else {
+            return;
+        }
+        cur_in_data = !cur_in_data;
+        st += 1;
+    }
+    if !cur_in_data {
+        let mut i: usize = 0;
+        'c4: while i + 4 <= n {
+            store_f64x4(data_re, i, load_f64x4(scratch_re, i));
+            store_f64x4(data_im, i, load_f64x4(scratch_im, i));
+            i += 4;
+        }
+        'cpy: while i < n {
+            data_re[i] = scratch_re[i];
+            data_im[i] = scratch_im[i];
+            i += 1;
+        }
+    }
+}
+
+#[inline(never)]
+fn opt_stage_r2_f32(
+    n: usize,
+    m: usize,
+    qm: usize,
+    tw_off: usize,
+    tw_re: &[f32],
+    tw_im: &[f32],
+    src_re: &[f32],
+    src_im: &[f32],
+    dst_re: &mut [f32],
+    dst_im: &mut [f32],
+)
+    requires bounds {
+        (1 ≤ m)
+        × (2 * qm ≡ n)
+        × (n ≤ length src_re.now)
+        × (n ≤ length src_im.now)
+        × (n ≤ length dst_re.old)
+        × (n ≤ length dst_im.old)
+        × (tw_off + m ≤ length tw_re.now)
+        × (tw_off + m ≤ length tw_im.now)
+    }
+    ensures kept {
+        (length dst_re.new ≡ length dst_re.old)
+        × (length dst_im.new ≡ length dst_im.old)
+    }
+{
+    let rm = 2 * m;
+    let mut i_t: usize = 0;
+    let mut o_t: usize = 0;
+    'tl: while i_t + m <= qm && o_t + rm <= n {
+        let a_r = src_re[i_t];
+        let a_i = src_im[i_t];
+        let b_r = src_re[i_t + qm];
+        let b_i = src_im[i_t + qm];
+        dst_re[o_t] = add32(a_r, b_r);
+        dst_im[o_t] = add32(a_i, b_i);
+        dst_re[o_t + m] = sub32(a_r, b_r);
+        dst_im[o_t + m] = sub32(a_i, b_i);
+
+        let mut k: usize = 1;
+        'kv: while k + 8 <= m {
+            let i0 = i_t + k;
+            let o0 = o_t + k;
+            let ar = load_f32x8(src_re, i0);
+            let ai = load_f32x8(src_im, i0);
+            let sr = load_f32x8(src_re, i0 + qm);
+            let si = load_f32x8(src_im, i0 + qm);
+            let tr = load_f32x8(tw_re, tw_off + k);
+            let ti = load_f32x8(tw_im, tw_off + k);
+            let br = cmul_re_f32x8(sr, si, tr, ti);
+            let bi = cmul_im_f32x8(sr, si, tr, ti);
+            store_f32x8(dst_re, o0, ar + br);
+            store_f32x8(dst_im, o0, ai + bi);
+            store_f32x8(dst_re, o0 + m, ar - br);
+            store_f32x8(dst_im, o0 + m, ai - bi);
+            k += 8;
+        }
+        'kl: while k < m {
+            let a_r = src_re[i_t + k];
+            let a_i = src_im[i_t + k];
+            let (b_r, b_i) = cmul32(src_re[i_t + k + qm], src_im[i_t + k + qm], tw_re[tw_off + k], tw_im[tw_off + k]);
+            dst_re[o_t + k] = add32(a_r, b_r);
+            dst_im[o_t + k] = add32(a_i, b_i);
+            dst_re[o_t + k + m] = sub32(a_r, b_r);
+            dst_im[o_t + k + m] = sub32(a_i, b_i);
+            k += 1;
+        }
+        i_t += m;
+        o_t += rm;
+    }
+}
+
+#[inline(never)]
+fn opt_stage_r4_f32(
+    n: usize,
+    m: usize,
+    qm: usize,
+    s4: f32,
+    tw_off: usize,
+    tw_re: &[f32],
+    tw_im: &[f32],
+    src_re: &[f32],
+    src_im: &[f32],
+    dst_re: &mut [f32],
+    dst_im: &mut [f32],
+)
+    requires bounds {
+        (1 ≤ m)
+        × (4 * qm ≡ n)
+        × (n ≤ length src_re.now)
+        × (n ≤ length src_im.now)
+        × (n ≤ length dst_re.old)
+        × (n ≤ length dst_im.old)
+        × (tw_off + 3 * m ≤ length tw_re.now)
+        × (tw_off + 3 * m ≤ length tw_im.now)
+    }
+    ensures kept {
+        (length dst_re.new ≡ length dst_re.old)
+        × (length dst_im.new ≡ length dst_im.old)
+    }
+{
+    let rm = 4 * m;
+    let qm2 = 2 * qm;
+    let qm3 = 3 * qm;
+    let m2 = 2 * m;
+    let m3 = 3 * m;
+    let vs4 = f32x8::splat(s4);
+    let mut i_t: usize = 0;
+    let mut o_t: usize = 0;
+    'tl: while i_t + m <= qm && o_t + rm <= n {
+        let x0r = src_re[i_t];
+        let x0i = src_im[i_t];
+        let x1r = src_re[i_t + qm];
+        let x1i = src_im[i_t + qm];
+        let x2r = src_re[i_t + qm2];
+        let x2i = src_im[i_t + qm2];
+        let x3r = src_re[i_t + qm3];
+        let x3i = src_im[i_t + qm3];
+        let t0r = add32(x0r, x2r);
+        let t0i = add32(x0i, x2i);
+        let t1r = sub32(x0r, x2r);
+        let t1i = sub32(x0i, x2i);
+        let t2r = add32(x1r, x3r);
+        let t2i = add32(x1i, x3i);
+        let t3r = sub32(x1r, x3r);
+        let t3i = sub32(x1i, x3i);
+        dst_re[o_t] = add32(t0r, t2r);
+        dst_im[o_t] = add32(t0i, t2i);
+        dst_re[o_t + m] = sub32(t1r, mul32(s4, t3i));
+        dst_im[o_t + m] = add32(t1i, mul32(s4, t3r));
+        dst_re[o_t + m2] = sub32(t0r, t2r);
+        dst_im[o_t + m2] = sub32(t0i, t2i);
+        dst_re[o_t + m3] = add32(t1r, mul32(s4, t3i));
+        dst_im[o_t + m3] = sub32(t1i, mul32(s4, t3r));
+
+        let mut k: usize = 1;
+        'kv: while k + 8 <= m {
+            let i0 = i_t + k;
+            let o0 = o_t + k;
+            let vx0r = load_f32x8(src_re, i0);
+            let vx0i = load_f32x8(src_im, i0);
+            let s1r = load_f32x8(src_re, i0 + qm);
+            let s1i = load_f32x8(src_im, i0 + qm);
+            let tw1r = load_f32x8(tw_re, tw_off + k);
+            let tw1i = load_f32x8(tw_im, tw_off + k);
+            let vx1r = cmul_re_f32x8(s1r, s1i, tw1r, tw1i);
+            let vx1i = cmul_im_f32x8(s1r, s1i, tw1r, tw1i);
+            let s2r = load_f32x8(src_re, i0 + qm2);
+            let s2i = load_f32x8(src_im, i0 + qm2);
+            let tw2r = load_f32x8(tw_re, tw_off + m + k);
+            let tw2i = load_f32x8(tw_im, tw_off + m + k);
+            let vx2r = cmul_re_f32x8(s2r, s2i, tw2r, tw2i);
+            let vx2i = cmul_im_f32x8(s2r, s2i, tw2r, tw2i);
+            let s3r = load_f32x8(src_re, i0 + qm3);
+            let s3i = load_f32x8(src_im, i0 + qm3);
+            let tw3r = load_f32x8(tw_re, tw_off + m2 + k);
+            let tw3i = load_f32x8(tw_im, tw_off + m2 + k);
+            let vx3r = cmul_re_f32x8(s3r, s3i, tw3r, tw3i);
+            let vx3i = cmul_im_f32x8(s3r, s3i, tw3r, tw3i);
+
+            let vt0r = vx0r + vx2r;
+            let vt0i = vx0i + vx2i;
+            let vt1r = vx0r - vx2r;
+            let vt1i = vx0i - vx2i;
+            let vt2r = vx1r + vx3r;
+            let vt2i = vx1i + vx3i;
+            let vt3r = vx1r - vx3r;
+            let vt3i = vx1i - vx3i;
+            let st3i = vs4 * vt3i;
+            let st3r = vs4 * vt3r;
+
+            store_f32x8(dst_re, o0, vt0r + vt2r);
+            store_f32x8(dst_im, o0, vt0i + vt2i);
+            store_f32x8(dst_re, o0 + m, vt1r - st3i);
+            store_f32x8(dst_im, o0 + m, vt1i + st3r);
+            store_f32x8(dst_re, o0 + m2, vt0r - vt2r);
+            store_f32x8(dst_im, o0 + m2, vt0i - vt2i);
+            store_f32x8(dst_re, o0 + m3, vt1r + st3i);
+            store_f32x8(dst_im, o0 + m3, vt1i - st3r);
+            k += 8;
+        }
+        'kl: while k < m {
+            let i0 = i_t + k;
+            let o0 = o_t + k;
+            let x0r = src_re[i0];
+            let x0i = src_im[i0];
+            let (x1r, x1i) = cmul32(src_re[i0 + qm], src_im[i0 + qm], tw_re[tw_off + k], tw_im[tw_off + k]);
+            let (x2r, x2i) = cmul32(src_re[i0 + qm2], src_im[i0 + qm2], tw_re[tw_off + m + k], tw_im[tw_off + m + k]);
+            let (x3r, x3i) = cmul32(src_re[i0 + qm3], src_im[i0 + qm3], tw_re[tw_off + m2 + k], tw_im[tw_off + m2 + k]);
+            let t0r = add32(x0r, x2r);
+            let t0i = add32(x0i, x2i);
+            let t1r = sub32(x0r, x2r);
+            let t1i = sub32(x0i, x2i);
+            let t2r = add32(x1r, x3r);
+            let t2i = add32(x1i, x3i);
+            let t3r = sub32(x1r, x3r);
+            let t3i = sub32(x1i, x3i);
+            dst_re[o0] = add32(t0r, t2r);
+            dst_im[o0] = add32(t0i, t2i);
+            dst_re[o0 + m] = sub32(t1r, mul32(s4, t3i));
+            dst_im[o0 + m] = add32(t1i, mul32(s4, t3r));
+            dst_re[o0 + m2] = sub32(t0r, t2r);
+            dst_im[o0 + m2] = sub32(t0i, t2i);
+            dst_re[o0 + m3] = add32(t1r, mul32(s4, t3i));
+            dst_im[o0 + m3] = sub32(t1i, mul32(s4, t3r));
+            k += 1;
+        }
+        i_t += m;
+        o_t += rm;
+    }
+}
+
+#[inline(never)]
+fn opt_stage_r3_f32(
+    n: usize,
+    m: usize,
+    qm: usize,
+    cr: f32,
+    ci: f32,
+    tw_off: usize,
+    tw_re: &[f32],
+    tw_im: &[f32],
+    src_re: &[f32],
+    src_im: &[f32],
+    dst_re: &mut [f32],
+    dst_im: &mut [f32],
+)
+    requires bounds {
+        (1 ≤ m)
+        × (3 * qm ≡ n)
+        × (n ≤ length src_re.now)
+        × (n ≤ length src_im.now)
+        × (n ≤ length dst_re.old)
+        × (n ≤ length dst_im.old)
+        × (tw_off + 2 * m ≤ length tw_re.now)
+        × (tw_off + 2 * m ≤ length tw_im.now)
+    }
+    ensures kept {
+        (length dst_re.new ≡ length dst_re.old)
+        × (length dst_im.new ≡ length dst_im.old)
+    }
+{
+    let rm = 3 * m;
+    let qm2 = 2 * qm;
+    let m2 = 2 * m;
+    let vcr = f32x8::splat(cr);
+    let vci = f32x8::splat(ci);
+    let vmci = f32x8::splat(neg32(ci));
+    let mut i_t: usize = 0;
+    let mut o_t: usize = 0;
+    'tl: while i_t + m <= qm && o_t + rm <= n {
+        let x0r = src_re[i_t];
+        let x0i = src_im[i_t];
+        let x1r = src_re[i_t + qm];
+        let x1i = src_im[i_t + qm];
+        let x2r = src_re[i_t + qm2];
+        let x2i = src_im[i_t + qm2];
+        let sum_r = add32(x1r, x2r);
+        let sum_i = add32(x1i, x2i);
+        let dif_r = sub32(x1r, x2r);
+        let dif_i = sub32(x1i, x2i);
+        let m_r = add32(x0r, mul32(cr, sum_r));
+        let m_i = add32(x0i, mul32(cr, sum_i));
+        let s_r = mul32(neg32(ci), dif_i);
+        let s_i = mul32(ci, dif_r);
+        dst_re[o_t] = add32(x0r, sum_r);
+        dst_im[o_t] = add32(x0i, sum_i);
+        dst_re[o_t + m] = add32(m_r, s_r);
+        dst_im[o_t + m] = add32(m_i, s_i);
+        dst_re[o_t + m2] = sub32(m_r, s_r);
+        dst_im[o_t + m2] = sub32(m_i, s_i);
+
+        let mut k: usize = 1;
+        'kv: while k + 8 <= m {
+            let i0 = i_t + k;
+            let o0 = o_t + k;
+            let vx0r = load_f32x8(src_re, i0);
+            let vx0i = load_f32x8(src_im, i0);
+            let s1r = load_f32x8(src_re, i0 + qm);
+            let s1i = load_f32x8(src_im, i0 + qm);
+            let tw1r = load_f32x8(tw_re, tw_off + k);
+            let tw1i = load_f32x8(tw_im, tw_off + k);
+            let vx1r = cmul_re_f32x8(s1r, s1i, tw1r, tw1i);
+            let vx1i = cmul_im_f32x8(s1r, s1i, tw1r, tw1i);
+            let s2r = load_f32x8(src_re, i0 + qm2);
+            let s2i = load_f32x8(src_im, i0 + qm2);
+            let tw2r = load_f32x8(tw_re, tw_off + m + k);
+            let tw2i = load_f32x8(tw_im, tw_off + m + k);
+            let vx2r = cmul_re_f32x8(s2r, s2i, tw2r, tw2i);
+            let vx2i = cmul_im_f32x8(s2r, s2i, tw2r, tw2i);
+
+            let vsum_r = vx1r + vx2r;
+            let vsum_i = vx1i + vx2i;
+            let vdif_r = vx1r - vx2r;
+            let vdif_i = vx1i - vx2i;
+            let vm_r = vx0r + vcr * vsum_r;
+            let vm_i = vx0i + vcr * vsum_i;
+            let vs_r = vmci * vdif_i;
+            let vs_i = vci * vdif_r;
+
+            store_f32x8(dst_re, o0, vx0r + vsum_r);
+            store_f32x8(dst_im, o0, vx0i + vsum_i);
+            store_f32x8(dst_re, o0 + m, vm_r + vs_r);
+            store_f32x8(dst_im, o0 + m, vm_i + vs_i);
+            store_f32x8(dst_re, o0 + m2, vm_r - vs_r);
+            store_f32x8(dst_im, o0 + m2, vm_i - vs_i);
+            k += 8;
+        }
+        'kl: while k < m {
+            let i0 = i_t + k;
+            let o0 = o_t + k;
+            let x0r = src_re[i0];
+            let x0i = src_im[i0];
+            let (x1r, x1i) = cmul32(src_re[i0 + qm], src_im[i0 + qm], tw_re[tw_off + k], tw_im[tw_off + k]);
+            let (x2r, x2i) = cmul32(src_re[i0 + qm2], src_im[i0 + qm2], tw_re[tw_off + m + k], tw_im[tw_off + m + k]);
+            let sum_r = add32(x1r, x2r);
+            let sum_i = add32(x1i, x2i);
+            let dif_r = sub32(x1r, x2r);
+            let dif_i = sub32(x1i, x2i);
+            let m_r = add32(x0r, mul32(cr, sum_r));
+            let m_i = add32(x0i, mul32(cr, sum_i));
+            let s_r = mul32(neg32(ci), dif_i);
+            let s_i = mul32(ci, dif_r);
+            dst_re[o0] = add32(x0r, sum_r);
+            dst_im[o0] = add32(x0i, sum_i);
+            dst_re[o0 + m] = add32(m_r, s_r);
+            dst_im[o0 + m] = add32(m_i, s_i);
+            dst_re[o0 + m2] = sub32(m_r, s_r);
+            dst_im[o0 + m2] = sub32(m_i, s_i);
+            k += 1;
+        }
+        i_t += m;
+        o_t += rm;
+    }
+}
+
+#[inline(never)]
+fn opt_stage_r5_f32(
+    n: usize,
+    m: usize,
+    qm: usize,
+    c1r: f32,
+    c1i: f32,
+    c2r: f32,
+    c2i: f32,
+    tw_off: usize,
+    tw_re: &[f32],
+    tw_im: &[f32],
+    src_re: &[f32],
+    src_im: &[f32],
+    dst_re: &mut [f32],
+    dst_im: &mut [f32],
+)
+    requires bounds {
+        (1 ≤ m)
+        × (5 * qm ≡ n)
+        × (n ≤ length src_re.now)
+        × (n ≤ length src_im.now)
+        × (n ≤ length dst_re.old)
+        × (n ≤ length dst_im.old)
+        × (tw_off + 4 * m ≤ length tw_re.now)
+        × (tw_off + 4 * m ≤ length tw_im.now)
+    }
+    ensures kept {
+        (length dst_re.new ≡ length dst_re.old)
+        × (length dst_im.new ≡ length dst_im.old)
+    }
+{
+    let rm = 5 * m;
+    let qm2 = 2 * qm;
+    let qm3 = 3 * qm;
+    let qm4 = 4 * qm;
+    let m2 = 2 * m;
+    let m3 = 3 * m;
+    let m4 = 4 * m;
+    let vc1r = f32x8::splat(c1r);
+    let vc1i = f32x8::splat(c1i);
+    let vc2r = f32x8::splat(c2r);
+    let vc2i = f32x8::splat(c2i);
+    let mut i_t: usize = 0;
+    let mut o_t: usize = 0;
+    'tl: while i_t + m <= qm && o_t + rm <= n {
+        let x0r = src_re[i_t];
+        let x0i = src_im[i_t];
+        let x1r = src_re[i_t + qm];
+        let x1i = src_im[i_t + qm];
+        let x2r = src_re[i_t + qm2];
+        let x2i = src_im[i_t + qm2];
+        let x3r = src_re[i_t + qm3];
+        let x3i = src_im[i_t + qm3];
+        let x4r = src_re[i_t + qm4];
+        let x4i = src_im[i_t + qm4];
+        let s1r = add32(x1r, x4r);
+        let s1i = add32(x1i, x4i);
+        let d1r = sub32(x1r, x4r);
+        let d1i = sub32(x1i, x4i);
+        let s2r = add32(x2r, x3r);
+        let s2i = add32(x2i, x3i);
+        let d2r = sub32(x2r, x3r);
+        let d2i = sub32(x2i, x3i);
+        let m1r = add32(add32(x0r, mul32(c1r, s1r)), mul32(c2r, s2r));
+        let m1i = add32(add32(x0i, mul32(c1r, s1i)), mul32(c2r, s2i));
+        let m2r = add32(add32(x0r, mul32(c2r, s1r)), mul32(c1r, s2r));
+        let m2i = add32(add32(x0i, mul32(c2r, s1i)), mul32(c1r, s2i));
+        let i1r = neg32(add32(mul32(c1i, d1i), mul32(c2i, d2i)));
+        let i1i = add32(mul32(c1i, d1r), mul32(c2i, d2r));
+        let i2r = neg32(sub32(mul32(c2i, d1i), mul32(c1i, d2i)));
+        let i2i = sub32(mul32(c2i, d1r), mul32(c1i, d2r));
+        write_r5_f32(
+            dst_re, dst_im, o_t, m,
+            add32(add32(x0r, s1r), s2r), add32(add32(x0i, s1i), s2i),
+            add32(m1r, i1r), add32(m1i, i1i),
+            add32(m2r, i2r), add32(m2i, i2i),
+            sub32(m2r, i2r), sub32(m2i, i2i),
+            sub32(m1r, i1r), sub32(m1i, i1i),
+        );
+
+        let mut k: usize = 1;
+        'kv: while k + 8 <= m {
+            let i0 = i_t + k;
+            let o0 = o_t + k;
+            let vx0r = load_f32x8(src_re, i0);
+            let vx0i = load_f32x8(src_im, i0);
+            let sr1 = load_f32x8(src_re, i0 + qm);
+            let si1 = load_f32x8(src_im, i0 + qm);
+            let tw1r = load_f32x8(tw_re, tw_off + k);
+            let tw1i = load_f32x8(tw_im, tw_off + k);
+            let vx1r = cmul_re_f32x8(sr1, si1, tw1r, tw1i);
+            let vx1i = cmul_im_f32x8(sr1, si1, tw1r, tw1i);
+            let sr2 = load_f32x8(src_re, i0 + qm2);
+            let si2 = load_f32x8(src_im, i0 + qm2);
+            let tw2r = load_f32x8(tw_re, tw_off + m + k);
+            let tw2i = load_f32x8(tw_im, tw_off + m + k);
+            let vx2r = cmul_re_f32x8(sr2, si2, tw2r, tw2i);
+            let vx2i = cmul_im_f32x8(sr2, si2, tw2r, tw2i);
+            let sr3 = load_f32x8(src_re, i0 + qm3);
+            let si3 = load_f32x8(src_im, i0 + qm3);
+            let tw3r = load_f32x8(tw_re, tw_off + m2 + k);
+            let tw3i = load_f32x8(tw_im, tw_off + m2 + k);
+            let vx3r = cmul_re_f32x8(sr3, si3, tw3r, tw3i);
+            let vx3i = cmul_im_f32x8(sr3, si3, tw3r, tw3i);
+            let sr4 = load_f32x8(src_re, i0 + qm4);
+            let si4 = load_f32x8(src_im, i0 + qm4);
+            let tw4r = load_f32x8(tw_re, tw_off + m3 + k);
+            let tw4i = load_f32x8(tw_im, tw_off + m3 + k);
+            let vx4r = cmul_re_f32x8(sr4, si4, tw4r, tw4i);
+            let vx4i = cmul_im_f32x8(sr4, si4, tw4r, tw4i);
+
+            let vs1r = vx1r + vx4r;
+            let vs1i = vx1i + vx4i;
+            let vd1r = vx1r - vx4r;
+            let vd1i = vx1i - vx4i;
+            let vs2r = vx2r + vx3r;
+            let vs2i = vx2i + vx3i;
+            let vd2r = vx2r - vx3r;
+            let vd2i = vx2i - vx3i;
+
+            let vm1r = (vx0r + vc1r * vs1r) + vc2r * vs2r;
+            let vm1i = (vx0i + vc1r * vs1i) + vc2r * vs2i;
+            let vm2r = (vx0r + vc2r * vs1r) + vc1r * vs2r;
+            let vm2i = (vx0i + vc2r * vs1i) + vc1r * vs2i;
+
+            let vi1r = -(vc1i * vd1i + vc2i * vd2i);
+            let vi1i = vc1i * vd1r + vc2i * vd2r;
+            let vi2r = -(vc2i * vd1i - vc1i * vd2i);
+            let vi2i = vc2i * vd1r - vc1i * vd2r;
+
+            store_f32x8(dst_re, o0, (vx0r + vs1r) + vs2r);
+            store_f32x8(dst_im, o0, (vx0i + vs1i) + vs2i);
+            store_f32x8(dst_re, o0 + m, vm1r + vi1r);
+            store_f32x8(dst_im, o0 + m, vm1i + vi1i);
+            store_f32x8(dst_re, o0 + m2, vm2r + vi2r);
+            store_f32x8(dst_im, o0 + m2, vm2i + vi2i);
+            store_f32x8(dst_re, o0 + m3, vm2r - vi2r);
+            store_f32x8(dst_im, o0 + m3, vm2i - vi2i);
+            store_f32x8(dst_re, o0 + m4, vm1r - vi1r);
+            store_f32x8(dst_im, o0 + m4, vm1i - vi1i);
+            k += 8;
+        }
+        'kl: while k < m {
+            let i0 = i_t + k;
+            let o0 = o_t + k;
+            let x0r = src_re[i0];
+            let x0i = src_im[i0];
+            let (x1r, x1i) = cmul32(src_re[i0 + qm], src_im[i0 + qm], tw_re[tw_off + k], tw_im[tw_off + k]);
+            let (x2r, x2i) = cmul32(src_re[i0 + qm2], src_im[i0 + qm2], tw_re[tw_off + m + k], tw_im[tw_off + m + k]);
+            let (x3r, x3i) = cmul32(src_re[i0 + qm3], src_im[i0 + qm3], tw_re[tw_off + m2 + k], tw_im[tw_off + m2 + k]);
+            let (x4r, x4i) = cmul32(src_re[i0 + qm4], src_im[i0 + qm4], tw_re[tw_off + m3 + k], tw_im[tw_off + m3 + k]);
+            let s1r = add32(x1r, x4r);
+            let s1i = add32(x1i, x4i);
+            let d1r = sub32(x1r, x4r);
+            let d1i = sub32(x1i, x4i);
+            let s2r = add32(x2r, x3r);
+            let s2i = add32(x2i, x3i);
+            let d2r = sub32(x2r, x3r);
+            let d2i = sub32(x2i, x3i);
+            let m1r = add32(add32(x0r, mul32(c1r, s1r)), mul32(c2r, s2r));
+            let m1i = add32(add32(x0i, mul32(c1r, s1i)), mul32(c2r, s2i));
+            let m2r = add32(add32(x0r, mul32(c2r, s1r)), mul32(c1r, s2r));
+            let m2i = add32(add32(x0i, mul32(c2r, s1i)), mul32(c1r, s2i));
+            let i1r = neg32(add32(mul32(c1i, d1i), mul32(c2i, d2i)));
+            let i1i = add32(mul32(c1i, d1r), mul32(c2i, d2r));
+            let i2r = neg32(sub32(mul32(c2i, d1i), mul32(c1i, d2i)));
+            let i2i = sub32(mul32(c2i, d1r), mul32(c1i, d2r));
+            write_r5_f32(
+                dst_re, dst_im, o0, m,
+                add32(add32(x0r, s1r), s2r), add32(add32(x0i, s1i), s2i),
+                add32(m1r, i1r), add32(m1i, i1i),
+                add32(m2r, i2r), add32(m2i, i2i),
+                sub32(m2r, i2r), sub32(m2i, i2i),
+                sub32(m1r, i1r), sub32(m1i, i1i),
+            );
+            k += 1;
+        }
+        i_t += m;
+        o_t += rm;
+    }
+}
+
+#[inline(never)]
+fn opt_stage_r7_f32(
+    n: usize,
+    m: usize,
+    qm: usize,
+    c1r: f32,
+    c1i: f32,
+    c2r: f32,
+    c2i: f32,
+    c3r: f32,
+    c3i: f32,
+    tw_off: usize,
+    tw_re: &[f32],
+    tw_im: &[f32],
+    src_re: &[f32],
+    src_im: &[f32],
+    dst_re: &mut [f32],
+    dst_im: &mut [f32],
+)
+    requires bounds {
+        (1 ≤ m)
+        × (7 * qm ≡ n)
+        × (n ≤ length src_re.now)
+        × (n ≤ length src_im.now)
+        × (n ≤ length dst_re.old)
+        × (n ≤ length dst_im.old)
+        × (tw_off + 6 * m ≤ length tw_re.now)
+        × (tw_off + 6 * m ≤ length tw_im.now)
+    }
+    ensures kept {
+        (length dst_re.new ≡ length dst_re.old)
+        × (length dst_im.new ≡ length dst_im.old)
+    }
+{
+    let rm = 7 * m;
+    let qm2 = 2 * qm;
+    let qm3 = 3 * qm;
+    let qm4 = 4 * qm;
+    let qm5 = 5 * qm;
+    let qm6 = 6 * qm;
+    let m2 = 2 * m;
+    let m3 = 3 * m;
+    let m4 = 4 * m;
+    let m5 = 5 * m;
+    let m6 = 6 * m;
+    let vc1r = f32x8::splat(c1r);
+    let vc1i = f32x8::splat(c1i);
+    let vc2r = f32x8::splat(c2r);
+    let vc2i = f32x8::splat(c2i);
+    let vc3r = f32x8::splat(c3r);
+    let vc3i = f32x8::splat(c3i);
+    let mut i_t: usize = 0;
+    let mut o_t: usize = 0;
+    'tl: while i_t + m <= qm && o_t + rm <= n {
+        let x0r = src_re[i_t];
+        let x0i = src_im[i_t];
+        let x1r = src_re[i_t + qm];
+        let x1i = src_im[i_t + qm];
+        let x2r = src_re[i_t + qm2];
+        let x2i = src_im[i_t + qm2];
+        let x3r = src_re[i_t + qm3];
+        let x3i = src_im[i_t + qm3];
+        let x4r = src_re[i_t + qm4];
+        let x4i = src_im[i_t + qm4];
+        let x5r = src_re[i_t + qm5];
+        let x5i = src_im[i_t + qm5];
+        let x6r = src_re[i_t + qm6];
+        let x6i = src_im[i_t + qm6];
+        let s1r = add32(x1r, x6r);
+        let s1i = add32(x1i, x6i);
+        let d1r = sub32(x1r, x6r);
+        let d1i = sub32(x1i, x6i);
+        let s2r = add32(x2r, x5r);
+        let s2i = add32(x2i, x5i);
+        let d2r = sub32(x2r, x5r);
+        let d2i = sub32(x2i, x5i);
+        let s3r = add32(x3r, x4r);
+        let s3i = add32(x3i, x4i);
+        let d3r = sub32(x3r, x4r);
+        let d3i = sub32(x3i, x4i);
+        let m1r = add32(add32(add32(x0r, mul32(c1r, s1r)), mul32(c2r, s2r)), mul32(c3r, s3r));
+        let m1i = add32(add32(add32(x0i, mul32(c1r, s1i)), mul32(c2r, s2i)), mul32(c3r, s3i));
+        let m2r = add32(add32(add32(x0r, mul32(c2r, s1r)), mul32(c3r, s2r)), mul32(c1r, s3r));
+        let m2i = add32(add32(add32(x0i, mul32(c2r, s1i)), mul32(c3r, s2i)), mul32(c1r, s3i));
+        let m3r = add32(add32(add32(x0r, mul32(c3r, s1r)), mul32(c1r, s2r)), mul32(c2r, s3r));
+        let m3i = add32(add32(add32(x0i, mul32(c3r, s1i)), mul32(c1r, s2i)), mul32(c2r, s3i));
+        let i1r = neg32(add32(add32(mul32(c1i, d1i), mul32(c2i, d2i)), mul32(c3i, d3i)));
+        let i1i = add32(add32(mul32(c1i, d1r), mul32(c2i, d2r)), mul32(c3i, d3r));
+        let i2r = neg32(sub32(sub32(mul32(c2i, d1i), mul32(c3i, d2i)), mul32(c1i, d3i)));
+        let i2i = sub32(sub32(mul32(c2i, d1r), mul32(c3i, d2r)), mul32(c1i, d3r));
+        let i3r = neg32(add32(sub32(mul32(c3i, d1i), mul32(c1i, d2i)), mul32(c2i, d3i)));
+        let i3i = add32(sub32(mul32(c3i, d1r), mul32(c1i, d2r)), mul32(c2i, d3r));
+        write_r7_f32(
+            dst_re, dst_im, o_t, m,
+            add32(add32(add32(x0r, s1r), s2r), s3r), add32(add32(add32(x0i, s1i), s2i), s3i),
+            add32(m1r, i1r), add32(m1i, i1i),
+            add32(m2r, i2r), add32(m2i, i2i),
+            add32(m3r, i3r), add32(m3i, i3i),
+            sub32(m3r, i3r), sub32(m3i, i3i),
+            sub32(m2r, i2r), sub32(m2i, i2i),
+            sub32(m1r, i1r), sub32(m1i, i1i),
+        );
+
+        let mut k: usize = 1;
+        'kv: while k + 8 <= m {
+            let i0 = i_t + k;
+            let o0 = o_t + k;
+            let vx0r = load_f32x8(src_re, i0);
+            let vx0i = load_f32x8(src_im, i0);
+            let sr1 = load_f32x8(src_re, i0 + qm);
+            let si1 = load_f32x8(src_im, i0 + qm);
+            let tw1r = load_f32x8(tw_re, tw_off + k);
+            let tw1i = load_f32x8(tw_im, tw_off + k);
+            let vx1r = cmul_re_f32x8(sr1, si1, tw1r, tw1i);
+            let vx1i = cmul_im_f32x8(sr1, si1, tw1r, tw1i);
+            let sr2 = load_f32x8(src_re, i0 + qm2);
+            let si2 = load_f32x8(src_im, i0 + qm2);
+            let tw2r = load_f32x8(tw_re, tw_off + m + k);
+            let tw2i = load_f32x8(tw_im, tw_off + m + k);
+            let vx2r = cmul_re_f32x8(sr2, si2, tw2r, tw2i);
+            let vx2i = cmul_im_f32x8(sr2, si2, tw2r, tw2i);
+            let sr3 = load_f32x8(src_re, i0 + qm3);
+            let si3 = load_f32x8(src_im, i0 + qm3);
+            let tw3r = load_f32x8(tw_re, tw_off + m2 + k);
+            let tw3i = load_f32x8(tw_im, tw_off + m2 + k);
+            let vx3r = cmul_re_f32x8(sr3, si3, tw3r, tw3i);
+            let vx3i = cmul_im_f32x8(sr3, si3, tw3r, tw3i);
+            let sr4 = load_f32x8(src_re, i0 + qm4);
+            let si4 = load_f32x8(src_im, i0 + qm4);
+            let tw4r = load_f32x8(tw_re, tw_off + m3 + k);
+            let tw4i = load_f32x8(tw_im, tw_off + m3 + k);
+            let vx4r = cmul_re_f32x8(sr4, si4, tw4r, tw4i);
+            let vx4i = cmul_im_f32x8(sr4, si4, tw4r, tw4i);
+            let sr5 = load_f32x8(src_re, i0 + qm5);
+            let si5 = load_f32x8(src_im, i0 + qm5);
+            let tw5r = load_f32x8(tw_re, tw_off + m4 + k);
+            let tw5i = load_f32x8(tw_im, tw_off + m4 + k);
+            let vx5r = cmul_re_f32x8(sr5, si5, tw5r, tw5i);
+            let vx5i = cmul_im_f32x8(sr5, si5, tw5r, tw5i);
+            let sr6 = load_f32x8(src_re, i0 + qm6);
+            let si6 = load_f32x8(src_im, i0 + qm6);
+            let tw6r = load_f32x8(tw_re, tw_off + m5 + k);
+            let tw6i = load_f32x8(tw_im, tw_off + m5 + k);
+            let vx6r = cmul_re_f32x8(sr6, si6, tw6r, tw6i);
+            let vx6i = cmul_im_f32x8(sr6, si6, tw6r, tw6i);
+
+            let vs1r = vx1r + vx6r;
+            let vs1i = vx1i + vx6i;
+            let vd1r = vx1r - vx6r;
+            let vd1i = vx1i - vx6i;
+            let vs2r = vx2r + vx5r;
+            let vs2i = vx2i + vx5i;
+            let vd2r = vx2r - vx5r;
+            let vd2i = vx2i - vx5i;
+            let vs3r = vx3r + vx4r;
+            let vs3i = vx3i + vx4i;
+            let vd3r = vx3r - vx4r;
+            let vd3i = vx3i - vx4i;
+
+            let vm1r = ((vx0r + vc1r * vs1r) + vc2r * vs2r) + vc3r * vs3r;
+            let vm1i = ((vx0i + vc1r * vs1i) + vc2r * vs2i) + vc3r * vs3i;
+            let vm2r = ((vx0r + vc2r * vs1r) + vc3r * vs2r) + vc1r * vs3r;
+            let vm2i = ((vx0i + vc2r * vs1i) + vc3r * vs2i) + vc1r * vs3i;
+            let vm3r = ((vx0r + vc3r * vs1r) + vc1r * vs2r) + vc2r * vs3r;
+            let vm3i = ((vx0i + vc3r * vs1i) + vc1r * vs2i) + vc2r * vs3i;
+
+            let vi1r = -((vc1i * vd1i + vc2i * vd2i) + vc3i * vd3i);
+            let vi1i = (vc1i * vd1r + vc2i * vd2r) + vc3i * vd3r;
+            let vi2r = -((vc2i * vd1i - vc3i * vd2i) - vc1i * vd3i);
+            let vi2i = (vc2i * vd1r - vc3i * vd2r) - vc1i * vd3r;
+            let vi3r = -((vc3i * vd1i - vc1i * vd2i) + vc2i * vd3i);
+            let vi3i = (vc3i * vd1r - vc1i * vd2r) + vc2i * vd3r;
+
+            store_f32x8(dst_re, o0, ((vx0r + vs1r) + vs2r) + vs3r);
+            store_f32x8(dst_im, o0, ((vx0i + vs1i) + vs2i) + vs3i);
+            store_f32x8(dst_re, o0 + m, vm1r + vi1r);
+            store_f32x8(dst_im, o0 + m, vm1i + vi1i);
+            store_f32x8(dst_re, o0 + m2, vm2r + vi2r);
+            store_f32x8(dst_im, o0 + m2, vm2i + vi2i);
+            store_f32x8(dst_re, o0 + m3, vm3r + vi3r);
+            store_f32x8(dst_im, o0 + m3, vm3i + vi3i);
+            store_f32x8(dst_re, o0 + m4, vm3r - vi3r);
+            store_f32x8(dst_im, o0 + m4, vm3i - vi3i);
+            store_f32x8(dst_re, o0 + m5, vm2r - vi2r);
+            store_f32x8(dst_im, o0 + m5, vm2i - vi2i);
+            store_f32x8(dst_re, o0 + m6, vm1r - vi1r);
+            store_f32x8(dst_im, o0 + m6, vm1i - vi1i);
+            k += 8;
+        }
+        'kl: while k < m {
+            let i0 = i_t + k;
+            let o0 = o_t + k;
+            let x0r = src_re[i0];
+            let x0i = src_im[i0];
+            let (x1r, x1i) = cmul32(src_re[i0 + qm], src_im[i0 + qm], tw_re[tw_off + k], tw_im[tw_off + k]);
+            let (x2r, x2i) = cmul32(src_re[i0 + qm2], src_im[i0 + qm2], tw_re[tw_off + m + k], tw_im[tw_off + m + k]);
+            let (x3r, x3i) = cmul32(src_re[i0 + qm3], src_im[i0 + qm3], tw_re[tw_off + m2 + k], tw_im[tw_off + m2 + k]);
+            let (x4r, x4i) = cmul32(src_re[i0 + qm4], src_im[i0 + qm4], tw_re[tw_off + m3 + k], tw_im[tw_off + m3 + k]);
+            let (x5r, x5i) = cmul32(src_re[i0 + qm5], src_im[i0 + qm5], tw_re[tw_off + m4 + k], tw_im[tw_off + m4 + k]);
+            let (x6r, x6i) = cmul32(src_re[i0 + qm6], src_im[i0 + qm6], tw_re[tw_off + m5 + k], tw_im[tw_off + m5 + k]);
+            let s1r = add32(x1r, x6r);
+            let s1i = add32(x1i, x6i);
+            let d1r = sub32(x1r, x6r);
+            let d1i = sub32(x1i, x6i);
+            let s2r = add32(x2r, x5r);
+            let s2i = add32(x2i, x5i);
+            let d2r = sub32(x2r, x5r);
+            let d2i = sub32(x2i, x5i);
+            let s3r = add32(x3r, x4r);
+            let s3i = add32(x3i, x4i);
+            let d3r = sub32(x3r, x4r);
+            let d3i = sub32(x3i, x4i);
+            let m1r = add32(add32(add32(x0r, mul32(c1r, s1r)), mul32(c2r, s2r)), mul32(c3r, s3r));
+            let m1i = add32(add32(add32(x0i, mul32(c1r, s1i)), mul32(c2r, s2i)), mul32(c3r, s3i));
+            let m2r = add32(add32(add32(x0r, mul32(c2r, s1r)), mul32(c3r, s2r)), mul32(c1r, s3r));
+            let m2i = add32(add32(add32(x0i, mul32(c2r, s1i)), mul32(c3r, s2i)), mul32(c1r, s3i));
+            let m3r = add32(add32(add32(x0r, mul32(c3r, s1r)), mul32(c1r, s2r)), mul32(c2r, s3r));
+            let m3i = add32(add32(add32(x0i, mul32(c3r, s1i)), mul32(c1r, s2i)), mul32(c2r, s3i));
+            let i1r = neg32(add32(add32(mul32(c1i, d1i), mul32(c2i, d2i)), mul32(c3i, d3i)));
+            let i1i = add32(add32(mul32(c1i, d1r), mul32(c2i, d2r)), mul32(c3i, d3r));
+            let i2r = neg32(sub32(sub32(mul32(c2i, d1i), mul32(c3i, d2i)), mul32(c1i, d3i)));
+            let i2i = sub32(sub32(mul32(c2i, d1r), mul32(c3i, d2r)), mul32(c1i, d3r));
+            let i3r = neg32(add32(sub32(mul32(c3i, d1i), mul32(c1i, d2i)), mul32(c2i, d3i)));
+            let i3i = add32(sub32(mul32(c3i, d1r), mul32(c1i, d2r)), mul32(c2i, d3r));
+            write_r7_f32(
+                dst_re, dst_im, o0, m,
+                add32(add32(add32(x0r, s1r), s2r), s3r), add32(add32(add32(x0i, s1i), s2i), s3i),
+                add32(m1r, i1r), add32(m1i, i1i),
+                add32(m2r, i2r), add32(m2i, i2i),
+                add32(m3r, i3r), add32(m3i, i3i),
+                sub32(m3r, i3r), sub32(m3i, i3i),
+                sub32(m2r, i2r), sub32(m2i, i2i),
+                sub32(m1r, i1r), sub32(m1i, i1i),
+            );
+            k += 1;
+        }
+        i_t += m;
+        o_t += rm;
+    }
+}
+
+#[inline(never)]
+pub fn opt_cfft_mixed_radix_f32(
+    n: usize,
+    inverse: usize,
+    radices: &[usize],
+    ms: &[usize],
+    tw_offs: &[usize],
+    tw_re: &[f32],
+    tw_im: &[f32],
+    c_consts: &[f32],
+    data_re: &mut [f32],
+    data_im: &mut [f32],
+    scratch_re: &mut [f32],
+    scratch_im: &mut [f32],
+)
+    requires bounds {
+        (n ≤ 1048576)
+        × (n ≤ length data_re.old)
+        × (n ≤ length data_im.old)
+        × (n ≤ length scratch_re.old)
+        × (n ≤ length scratch_im.old)
+        × (length ms.now ≡ length radices.now)
+        × (length tw_offs.now ≡ length radices.now)
+        × (length tw_im.now ≡ length tw_re.now)
+        × (12 ≤ length c_consts.now)
+    }
+    ensures kept {
+        (length data_re.new ≡ length data_re.old)
+        × (length data_im.new ≡ length data_im.old)
+        × (length scratch_re.new ≡ length scratch_re.old)
+        × (length scratch_im.new ≡ length scratch_im.old)
+    }
+{
+    if n <= 1 {
+        return;
+    }
+    let n_stages = radices.len();
+    let s4 = if inverse != 0 { 1.0_f32 } else { -1.0_f32 };
+    let mut cur_in_data = true;
+    let mut st: usize = 0;
+    'stg: while st < n_stages {
+        let r = radices[st];
+        let m = ms[st];
+        let tw_off = tw_offs[st];
+        if m == 0 || m > n || r == 0 || r > 7 {
+            return;
+        }
+        let rm = r * m;
+        if rm == 0 || rm > n || n % rm != 0 {
+            return;
+        }
+        let qm = n / r;
+        let tw_need = (r - 1) * m;
+        if tw_off > tw_re.len() || tw_need > tw_re.len() - tw_off {
+            return;
+        }
+        if r == 2 {
+            if cur_in_data {
+                opt_stage_r2_f32(n, m, qm, tw_off, tw_re, tw_im, data_re, data_im, scratch_re, scratch_im);
+            } else {
+                opt_stage_r2_f32(n, m, qm, tw_off, tw_re, tw_im, scratch_re, scratch_im, data_re, data_im);
+            }
+        } else if r == 4 {
+            if cur_in_data {
+                opt_stage_r4_f32(n, m, qm, s4, tw_off, tw_re, tw_im, data_re, data_im, scratch_re, scratch_im);
+            } else {
+                opt_stage_r4_f32(n, m, qm, s4, tw_off, tw_re, tw_im, scratch_re, scratch_im, data_re, data_im);
+            }
+        } else if r == 3 {
+            if cur_in_data {
+                opt_stage_r3_f32(n, m, qm, c_consts[0], c_consts[1], tw_off, tw_re, tw_im, data_re, data_im, scratch_re, scratch_im);
+            } else {
+                opt_stage_r3_f32(n, m, qm, c_consts[0], c_consts[1], tw_off, tw_re, tw_im, scratch_re, scratch_im, data_re, data_im);
+            }
+        } else if r == 5 {
+            if cur_in_data {
+                opt_stage_r5_f32(n, m, qm, c_consts[2], c_consts[3], c_consts[4], c_consts[5], tw_off, tw_re, tw_im, data_re, data_im, scratch_re, scratch_im);
+            } else {
+                opt_stage_r5_f32(n, m, qm, c_consts[2], c_consts[3], c_consts[4], c_consts[5], tw_off, tw_re, tw_im, scratch_re, scratch_im, data_re, data_im);
+            }
+        } else if r == 7 {
+            if cur_in_data {
+                opt_stage_r7_f32(n, m, qm, c_consts[6], c_consts[7], c_consts[8], c_consts[9], c_consts[10], c_consts[11], tw_off, tw_re, tw_im, data_re, data_im, scratch_re, scratch_im);
+            } else {
+                opt_stage_r7_f32(n, m, qm, c_consts[6], c_consts[7], c_consts[8], c_consts[9], c_consts[10], c_consts[11], tw_off, tw_re, tw_im, scratch_re, scratch_im, data_re, data_im);
+            }
+        } else {
+            return;
+        }
+        cur_in_data = !cur_in_data;
+        st += 1;
+    }
+    if !cur_in_data {
+        let mut i: usize = 0;
+        'c8: while i + 8 <= n {
+            store_f32x8(data_re, i, load_f32x8(scratch_re, i));
+            store_f32x8(data_im, i, load_f32x8(scratch_im, i));
+            i += 8;
+        }
+        'cpy: while i < n {
+            data_re[i] = scratch_re[i];
+            data_im[i] = scratch_im[i];
+            i += 1;
+        }
+    }
+}
+
+#[test]
+fn test_rubato_opt_parity_vs_base()
+    panics_only_if { ⊤ }
+{
+    let wave64: [f64; 32] = [
+        0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8,
+        0.9, -0.1, 0.2, -0.3, 0.4, -0.5, 0.6, -0.7,
+        0.8, -0.9, 0.15, -0.25, 0.35, -0.45, 0.55, -0.65,
+        0.75, -0.85, 0.95, -0.05, 0.12, -0.22, 0.32, -0.42,
+    ];
+    let sinc64: [f64; 16] = [
+        0.05, 0.06, 0.07, 0.08, 0.09, 0.10, 0.11, 0.12,
+        -0.05, -0.04, -0.03, -0.02, 0.01, 0.02, 0.03, 0.04,
+    ];
+    let db = rubato_base::sinc_dot_f64(&wave64, 3, &sinc64);
+    let do_ = opt_sinc_dot_f64(&wave64, 3, &sinc64);
+    assert!(db.to_bits() == do_.to_bits());
+
+    let ob: [f64; 8] = [-0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+    let mut ov: [f64; 4] = [-0.0, 0.5, 1.5, 2.5];
+    let mut wo: [f64; 4] = [0.0; 4];
+    opt_fft_ola_f64(&ob, &mut ov, &mut wo, 4);
+    assert!(wo[0].to_bits() == 0);
+    assert!(wo[1] > 1.49 && wo[1] < 1.51);
+    assert!(ov[3] > 6.99 && ov[3] < 7.01);
+}

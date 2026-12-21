@@ -1,0 +1,1242 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! C ABI bridge for proved `rubato` baseline (`rubato_base`) and AVX2 SIMD (`rubato_opt`) kernels.
+
+// ============================================================================
+// Baseline proved kernels (`rubato_base`)
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_sinc_dot_f32_base(
+    wave: &[f32],
+    index: usize,
+    sinc: &[f32],
+) -> f32
+    requires {
+        (length sinc.now % 8 ≡ 0)
+        × (index + length sinc.now ≤ length wave.now)
+    }
+{
+    rubato_base::sinc_dot_f32(wave, index, sinc)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_sinc_dot_f64_base(
+    wave: &[f64],
+    index: usize,
+    sinc: &[f64],
+) -> f64
+    requires {
+        (length sinc.now % 8 ≡ 0)
+        × (index + length sinc.now ≤ length wave.now)
+    }
+{
+    rubato_base::sinc_dot_f64(wave, index, sinc)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_sinc_accum_scaled_f32_base(
+    out: &mut [f32],
+    scale: f32,
+    input: &[f32],
+)
+    requires {
+        (length input.now % 8 ≡ 0)
+        × (length input.now ≤ length out.old)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    rubato_base::sinc_accum_scaled_f32(out, scale, input);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_sinc_accum_scaled_f64_base(
+    out: &mut [f64],
+    scale: f64,
+    input: &[f64],
+)
+    requires {
+        (length input.now % 8 ≡ 0)
+        × (length input.now ≤ length out.old)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    rubato_base::sinc_accum_scaled_f64(out, scale, input);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_sinc_cubic_2ch_block_f32_base(
+    sincs: &[f32],
+    sinc_len: usize,
+    wave0: &[f32],
+    wave1: &[f32],
+    bases: &[usize],
+    subs: &[usize],
+    shifts: &[usize],
+    weights: &[f32],
+    combined: &mut [f32],
+    out: &mut [f32],
+    output_offset: usize,
+    nbr_frames: usize,
+)
+    requires {
+        (8 ≤ sinc_len)
+        × (sinc_len % 8 ≡ 0)
+        × (sinc_len ≤ length sincs.now)
+        × (sinc_len + 1 ≤ length wave0.now)
+        × (length wave1.now ≡ length wave0.now)
+        × (nbr_frames ≤ 100000000)
+        × (output_offset ≤ 100000000)
+        × (length bases.now ≡ nbr_frames)
+        × (length subs.now ≡ 4 * nbr_frames)
+        × (length shifts.now ≡ 4 * nbr_frames)
+        × (length weights.now ≡ 4 * nbr_frames)
+        × (length combined.old ≡ sinc_len + 1)
+        × (2 * (output_offset + nbr_frames) ≤ length out.old)
+    }
+    ensures {
+        (length combined.new ≡ sinc_len + 1)
+        × (length out.new ≡ length out.old)
+    }
+{
+    rubato_base::sinc_cubic_2ch_block_f32(
+        sincs, sinc_len, wave0, wave1, bases, subs, shifts, weights, combined, out, output_offset,
+        nbr_frames,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_sinc_cubic_2ch_block_f64_base(
+    sincs: &[f64],
+    sinc_len: usize,
+    wave0: &[f64],
+    wave1: &[f64],
+    bases: &[usize],
+    subs: &[usize],
+    shifts: &[usize],
+    weights: &[f64],
+    combined: &mut [f64],
+    out: &mut [f64],
+    output_offset: usize,
+    nbr_frames: usize,
+)
+    requires {
+        (8 ≤ sinc_len)
+        × (sinc_len % 8 ≡ 0)
+        × (sinc_len ≤ length sincs.now)
+        × (sinc_len + 1 ≤ length wave0.now)
+        × (length wave1.now ≡ length wave0.now)
+        × (nbr_frames ≤ 100000000)
+        × (output_offset ≤ 100000000)
+        × (length bases.now ≡ nbr_frames)
+        × (length subs.now ≡ 4 * nbr_frames)
+        × (length shifts.now ≡ 4 * nbr_frames)
+        × (length weights.now ≡ 4 * nbr_frames)
+        × (length combined.old ≡ sinc_len + 1)
+        × (2 * (output_offset + nbr_frames) ≤ length out.old)
+    }
+    ensures {
+        (length combined.new ≡ sinc_len + 1)
+        × (length out.new ≡ length out.old)
+    }
+{
+    rubato_base::sinc_cubic_2ch_block_f64(
+        sincs, sinc_len, wave0, wave1, bases, subs, shifts, weights, combined, out, output_offset,
+        nbr_frames,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_sinc_cubic_1ch_block_f32_base(
+    sincs: &[f32],
+    sinc_len: usize,
+    wave: &[f32],
+    bases: &[usize],
+    subs: &[usize],
+    fracs: &[f32],
+    out: &mut [f32],
+    output_offset: usize,
+    nbr_frames: usize,
+)
+    requires {
+        (8 ≤ sinc_len)
+        × (sinc_len % 8 ≡ 0)
+        × (sinc_len ≤ length sincs.now)
+        × (sinc_len + 1 ≤ length wave.now)
+        × (nbr_frames ≤ 100000000)
+        × (output_offset ≤ 100000000)
+        × (length bases.now ≡ 4 * nbr_frames)
+        × (length subs.now ≡ 4 * nbr_frames)
+        × (length fracs.now ≡ nbr_frames)
+        × (output_offset + nbr_frames ≤ length out.old)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    rubato_base::sinc_cubic_1ch_block_f32(
+        sincs, sinc_len, wave, bases, subs, fracs, out, output_offset, nbr_frames,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_sinc_cubic_1ch_block_f64_base(
+    sincs: &[f64],
+    sinc_len: usize,
+    wave: &[f64],
+    bases: &[usize],
+    subs: &[usize],
+    fracs: &[f64],
+    out: &mut [f64],
+    output_offset: usize,
+    nbr_frames: usize,
+)
+    requires {
+        (8 ≤ sinc_len)
+        × (sinc_len % 8 ≡ 0)
+        × (sinc_len ≤ length sincs.now)
+        × (sinc_len + 1 ≤ length wave.now)
+        × (nbr_frames ≤ 100000000)
+        × (output_offset ≤ 100000000)
+        × (length bases.now ≡ 4 * nbr_frames)
+        × (length subs.now ≡ 4 * nbr_frames)
+        × (length fracs.now ≡ nbr_frames)
+        × (output_offset + nbr_frames ≤ length out.old)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    rubato_base::sinc_cubic_1ch_block_f64(
+        sincs, sinc_len, wave, bases, subs, fracs, out, output_offset, nbr_frames,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_sinc_linear_2ch_block_f64_base(
+    sincs: &[f64],
+    sinc_len: usize,
+    wave0: &[f64],
+    wave1: &[f64],
+    bases: &[usize],
+    subs: &[usize],
+    fracs: &[f64],
+    out: &mut [f64],
+    output_offset: usize,
+    nbr_frames: usize,
+)
+    requires {
+        (8 ≤ sinc_len)
+        × (sinc_len % 8 ≡ 0)
+        × (sinc_len ≤ length sincs.now)
+        × (sinc_len + 1 ≤ length wave0.now)
+        × (length wave1.now ≡ length wave0.now)
+        × (nbr_frames ≤ 100000000)
+        × (output_offset ≤ 100000000)
+        × (length bases.now ≡ 2 * nbr_frames)
+        × (length subs.now ≡ 2 * nbr_frames)
+        × (length fracs.now ≡ nbr_frames)
+        × (2 * (output_offset + nbr_frames) ≤ length out.old)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    rubato_base::sinc_linear_2ch_block_f64(
+        sincs, sinc_len, wave0, wave1, bases, subs, fracs, out, output_offset, nbr_frames,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_poly_cubic_2ch_block_f64_base(
+    wave0: &[f64],
+    wave1: &[f64],
+    starts: &[usize],
+    fracs: &[f64],
+    out: &mut [f64],
+    output_offset: usize,
+    nbr_frames: usize,
+)
+    requires {
+        (4 ≤ length wave0.now)
+        × (length wave1.now ≡ length wave0.now)
+        × (nbr_frames ≤ 100000000)
+        × (output_offset ≤ 100000000)
+        × (length starts.now ≡ nbr_frames)
+        × (length fracs.now ≡ nbr_frames)
+        × (2 * (output_offset + nbr_frames) ≤ length out.old)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    rubato_base::poly_cubic_2ch_block_f64(
+        wave0, wave1, starts, fracs, out, output_offset, nbr_frames,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_poly_cubic_2ch_block_f32_base(
+    wave0: &[f32],
+    wave1: &[f32],
+    starts: &[usize],
+    fracs: &[f32],
+    out: &mut [f32],
+    output_offset: usize,
+    nbr_frames: usize,
+)
+    requires {
+        (4 ≤ length wave0.now)
+        × (length wave1.now ≡ length wave0.now)
+        × (nbr_frames ≤ 100000000)
+        × (output_offset ≤ 100000000)
+        × (length starts.now ≡ nbr_frames)
+        × (length fracs.now ≡ nbr_frames)
+        × (2 * (output_offset + nbr_frames) ≤ length out.old)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    rubato_base::poly_cubic_2ch_block_f32(
+        wave0, wave1, starts, fracs, out, output_offset, nbr_frames,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_poly_cubic_1ch_block_f64_base(
+    wave: &[f64],
+    starts: &[usize],
+    fracs: &[f64],
+    out: &mut [f64],
+    output_offset: usize,
+    nbr_frames: usize,
+)
+    requires {
+        (4 ≤ length wave.now)
+        × (nbr_frames ≤ 100000000)
+        × (output_offset ≤ 100000000)
+        × (length starts.now ≡ nbr_frames)
+        × (length fracs.now ≡ nbr_frames)
+        × (output_offset + nbr_frames ≤ length out.old)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    rubato_base::poly_cubic_1ch_block_f64(wave, starts, fracs, out, output_offset, nbr_frames);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_poly_quintic_1ch_block_f64_base(
+    wave: &[f64],
+    starts: &[usize],
+    fracs: &[f64],
+    out: &mut [f64],
+    output_offset: usize,
+    nbr_frames: usize,
+)
+    requires {
+        (6 ≤ length wave.now)
+        × (nbr_frames ≤ 100000000)
+        × (output_offset ≤ 100000000)
+        × (length starts.now ≡ nbr_frames)
+        × (length fracs.now ≡ nbr_frames)
+        × (output_offset + nbr_frames ≤ length out.old)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    rubato_base::poly_quintic_1ch_block_f64(wave, starts, fracs, out, output_offset, nbr_frames);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_fft_spec_mul_f64_base(
+    in_re: &[f64],
+    in_im: &[f64],
+    flt_re: &[f64],
+    flt_im: &[f64],
+    out_re: &mut [f64],
+    out_im: &mut [f64],
+    new_len: usize,
+)
+    requires {
+        (new_len ≤ length in_re.now)
+        × (new_len ≤ length in_im.now)
+        × (new_len ≤ length flt_re.now)
+        × (new_len ≤ length flt_im.now)
+        × (new_len ≤ length out_re.old)
+        × (length out_im.old ≡ length out_re.old)
+    }
+    ensures {
+        (length out_re.new ≡ length out_re.old)
+        × (length out_im.new ≡ length out_im.old)
+    }
+{
+    rubato_base::fft_spec_mul_f64(in_re, in_im, flt_re, flt_im, out_re, out_im, new_len);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_fft_spec_mul_f32_base(
+    in_re: &[f32],
+    in_im: &[f32],
+    flt_re: &[f32],
+    flt_im: &[f32],
+    out_re: &mut [f32],
+    out_im: &mut [f32],
+    new_len: usize,
+)
+    requires {
+        (new_len ≤ length in_re.now)
+        × (new_len ≤ length in_im.now)
+        × (new_len ≤ length flt_re.now)
+        × (new_len ≤ length flt_im.now)
+        × (new_len ≤ length out_re.old)
+        × (length out_im.old ≡ length out_re.old)
+    }
+    ensures {
+        (length out_re.new ≡ length out_re.old)
+        × (length out_im.new ≡ length out_im.old)
+    }
+{
+    rubato_base::fft_spec_mul_f32(in_re, in_im, flt_re, flt_im, out_re, out_im, new_len);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_fft_ola_f64_base(
+    output_buf: &[f64],
+    overlap: &mut [f64],
+    wave_out: &mut [f64],
+    n_out: usize,
+)
+    requires {
+        (n_out ≤ 100000000)
+        × (2 * n_out ≤ length output_buf.now)
+        × (n_out ≤ length overlap.old)
+        × (n_out ≤ length wave_out.old)
+    }
+    ensures {
+        (length overlap.new ≡ length overlap.old)
+        × (length wave_out.new ≡ length wave_out.old)
+    }
+{
+    rubato_base::fft_ola_f64(output_buf, overlap, wave_out, n_out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_fft_ola_f32_base(
+    output_buf: &[f32],
+    overlap: &mut [f32],
+    wave_out: &mut [f32],
+    n_out: usize,
+)
+    requires {
+        (n_out ≤ 100000000)
+        × (2 * n_out ≤ length output_buf.now)
+        × (n_out ≤ length overlap.old)
+        × (n_out ≤ length wave_out.old)
+    }
+    ensures {
+        (length overlap.new ≡ length overlap.old)
+        × (length wave_out.new ≡ length wave_out.old)
+    }
+{
+    rubato_base::fft_ola_f32(output_buf, overlap, wave_out, n_out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_real_fft_fwd_unpack_f64_base(
+    work_re: &[f64],
+    work_im: &[f64],
+    tw_re: &[f64],
+    tw_im: &[f64],
+    out_re: &mut [f64],
+    out_im: &mut [f64],
+    half: usize,
+)
+    requires {
+        (1 ≤ half)
+        × (half ≤ 100000000)
+        × (half ≤ length work_re.now)
+        × (half ≤ length work_im.now)
+        × (half ≤ length tw_re.now)
+        × (half ≤ length tw_im.now)
+        × (half + 1 ≤ length out_re.old)
+        × (half + 1 ≤ length out_im.old)
+    }
+    ensures {
+        (length out_re.new ≡ length out_re.old)
+        × (length out_im.new ≡ length out_im.old)
+    }
+{
+    rubato_base::real_fft_fwd_unpack_f64(work_re, work_im, tw_re, tw_im, out_re, out_im, half);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_real_fft_fwd_unpack_f32_base(
+    work_re: &[f32],
+    work_im: &[f32],
+    tw_re: &[f32],
+    tw_im: &[f32],
+    out_re: &mut [f32],
+    out_im: &mut [f32],
+    half: usize,
+)
+    requires {
+        (1 ≤ half)
+        × (half ≤ 100000000)
+        × (half ≤ length work_re.now)
+        × (half ≤ length work_im.now)
+        × (half ≤ length tw_re.now)
+        × (half ≤ length tw_im.now)
+        × (half + 1 ≤ length out_re.old)
+        × (half + 1 ≤ length out_im.old)
+    }
+    ensures {
+        (length out_re.new ≡ length out_re.old)
+        × (length out_im.new ≡ length out_im.old)
+    }
+{
+    rubato_base::real_fft_fwd_unpack_f32(work_re, work_im, tw_re, tw_im, out_re, out_im, half);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_real_fft_inv_pack_f64_base(
+    in_re: &[f64],
+    in_im: &[f64],
+    tw_re: &[f64],
+    tw_im: &[f64],
+    work_re: &mut [f64],
+    work_im: &mut [f64],
+    half: usize,
+)
+    requires {
+        (1 ≤ half)
+        × (half ≤ 100000000)
+        × (half + 1 ≤ length in_re.now)
+        × (half + 1 ≤ length in_im.now)
+        × (half ≤ length tw_re.now)
+        × (half ≤ length tw_im.now)
+        × (half ≤ length work_re.old)
+        × (half ≤ length work_im.old)
+    }
+    ensures {
+        (length work_re.new ≡ length work_re.old)
+        × (length work_im.new ≡ length work_im.old)
+    }
+{
+    rubato_base::real_fft_inv_pack_f64(in_re, in_im, tw_re, tw_im, work_re, work_im, half);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_real_fft_inv_pack_f32_base(
+    in_re: &[f32],
+    in_im: &[f32],
+    tw_re: &[f32],
+    tw_im: &[f32],
+    work_re: &mut [f32],
+    work_im: &mut [f32],
+    half: usize,
+)
+    requires {
+        (1 ≤ half)
+        × (half ≤ 100000000)
+        × (half + 1 ≤ length in_re.now)
+        × (half + 1 ≤ length in_im.now)
+        × (half ≤ length tw_re.now)
+        × (half ≤ length tw_im.now)
+        × (half ≤ length work_re.old)
+        × (half ≤ length work_im.old)
+    }
+    ensures {
+        (length work_re.new ≡ length work_re.old)
+        × (length work_im.new ≡ length work_im.old)
+    }
+{
+    rubato_base::real_fft_inv_pack_f32(in_re, in_im, tw_re, tw_im, work_re, work_im, half);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_cfft_mixed_radix_f64_base(
+    n: usize,
+    inverse: usize,
+    radices: &[usize],
+    ms: &[usize],
+    tw_offs: &[usize],
+    tw_re: &[f64],
+    tw_im: &[f64],
+    c_consts: &[f64],
+    data_re: &mut [f64],
+    data_im: &mut [f64],
+    scratch_re: &mut [f64],
+    scratch_im: &mut [f64],
+)
+    requires {
+        (n ≤ 1048576)
+        × (n ≤ length data_re.old)
+        × (n ≤ length data_im.old)
+        × (n ≤ length scratch_re.old)
+        × (n ≤ length scratch_im.old)
+        × (length ms.now ≡ length radices.now)
+        × (length tw_offs.now ≡ length radices.now)
+        × (length tw_im.now ≡ length tw_re.now)
+        × (12 ≤ length c_consts.now)
+    }
+    ensures {
+        (length data_re.new ≡ length data_re.old)
+        × (length data_im.new ≡ length data_im.old)
+        × (length scratch_re.new ≡ length scratch_re.old)
+        × (length scratch_im.new ≡ length scratch_im.old)
+    }
+{
+    rubato_base::cfft_mixed_radix_f64(
+        n, inverse, radices, ms, tw_offs, tw_re, tw_im, c_consts, data_re, data_im, scratch_re,
+        scratch_im,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_cfft_mixed_radix_f32_base(
+    n: usize,
+    inverse: usize,
+    radices: &[usize],
+    ms: &[usize],
+    tw_offs: &[usize],
+    tw_re: &[f32],
+    tw_im: &[f32],
+    c_consts: &[f32],
+    data_re: &mut [f32],
+    data_im: &mut [f32],
+    scratch_re: &mut [f32],
+    scratch_im: &mut [f32],
+)
+    requires {
+        (n ≤ 1048576)
+        × (n ≤ length data_re.old)
+        × (n ≤ length data_im.old)
+        × (n ≤ length scratch_re.old)
+        × (n ≤ length scratch_im.old)
+        × (length ms.now ≡ length radices.now)
+        × (length tw_offs.now ≡ length radices.now)
+        × (length tw_im.now ≡ length tw_re.now)
+        × (12 ≤ length c_consts.now)
+    }
+    ensures {
+        (length data_re.new ≡ length data_re.old)
+        × (length data_im.new ≡ length data_im.old)
+        × (length scratch_re.new ≡ length scratch_re.old)
+        × (length scratch_im.new ≡ length scratch_im.old)
+    }
+{
+    rubato_base::cfft_mixed_radix_f32(
+        n, inverse, radices, ms, tw_offs, tw_re, tw_im, c_consts, data_re, data_im, scratch_re,
+        scratch_im,
+    );
+}
+
+// ============================================================================
+// Roofline-optimized proved AVX2 SIMD kernels (`rubato_opt`)
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_sinc_dot_f32_opt(
+    wave: &[f32],
+    index: usize,
+    sinc: &[f32],
+) -> f32
+    requires {
+        (length sinc.now % 8 ≡ 0)
+        × (index + length sinc.now ≤ length wave.now)
+    }
+{
+    rubato_opt::opt_sinc_dot_f32(wave, index, sinc)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_sinc_dot_f64_opt(
+    wave: &[f64],
+    index: usize,
+    sinc: &[f64],
+) -> f64
+    requires {
+        (length sinc.now % 8 ≡ 0)
+        × (index + length sinc.now ≤ length wave.now)
+    }
+{
+    rubato_opt::opt_sinc_dot_f64(wave, index, sinc)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_sinc_accum_scaled_f32_opt(
+    out: &mut [f32],
+    scale: f32,
+    input: &[f32],
+)
+    requires {
+        (length input.now % 8 ≡ 0)
+        × (length input.now ≤ length out.old)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    rubato_opt::opt_sinc_accum_scaled_f32(out, scale, input);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_sinc_accum_scaled_f64_opt(
+    out: &mut [f64],
+    scale: f64,
+    input: &[f64],
+)
+    requires {
+        (length input.now % 8 ≡ 0)
+        × (length input.now ≤ length out.old)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    rubato_opt::opt_sinc_accum_scaled_f64(out, scale, input);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_sinc_cubic_2ch_block_f32_opt(
+    sincs: &[f32],
+    sinc_len: usize,
+    wave0: &[f32],
+    wave1: &[f32],
+    bases: &[usize],
+    subs: &[usize],
+    shifts: &[usize],
+    weights: &[f32],
+    combined: &mut [f32],
+    out: &mut [f32],
+    output_offset: usize,
+    nbr_frames: usize,
+)
+    requires {
+        (8 ≤ sinc_len)
+        × (sinc_len % 8 ≡ 0)
+        × (sinc_len ≤ length sincs.now)
+        × (sinc_len + 1 ≤ length wave0.now)
+        × (length wave1.now ≡ length wave0.now)
+        × (nbr_frames ≤ 100000000)
+        × (output_offset ≤ 100000000)
+        × (length bases.now ≡ nbr_frames)
+        × (length subs.now ≡ 4 * nbr_frames)
+        × (length shifts.now ≡ 4 * nbr_frames)
+        × (length weights.now ≡ 4 * nbr_frames)
+        × (length combined.old ≡ sinc_len + 1)
+        × (2 * (output_offset + nbr_frames) ≤ length out.old)
+    }
+    ensures {
+        (length combined.new ≡ sinc_len + 1)
+        × (length out.new ≡ length out.old)
+    }
+{
+    rubato_opt::opt_sinc_cubic_2ch_block_f32(
+        sincs, sinc_len, wave0, wave1, bases, subs, shifts, weights, combined, out, output_offset,
+        nbr_frames,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_sinc_cubic_2ch_block_f64_opt(
+    sincs: &[f64],
+    sinc_len: usize,
+    wave0: &[f64],
+    wave1: &[f64],
+    bases: &[usize],
+    subs: &[usize],
+    shifts: &[usize],
+    weights: &[f64],
+    combined: &mut [f64],
+    out: &mut [f64],
+    output_offset: usize,
+    nbr_frames: usize,
+)
+    requires {
+        (8 ≤ sinc_len)
+        × (sinc_len % 8 ≡ 0)
+        × (sinc_len ≤ length sincs.now)
+        × (sinc_len + 1 ≤ length wave0.now)
+        × (length wave1.now ≡ length wave0.now)
+        × (nbr_frames ≤ 100000000)
+        × (output_offset ≤ 100000000)
+        × (length bases.now ≡ nbr_frames)
+        × (length subs.now ≡ 4 * nbr_frames)
+        × (length shifts.now ≡ 4 * nbr_frames)
+        × (length weights.now ≡ 4 * nbr_frames)
+        × (length combined.old ≡ sinc_len + 1)
+        × (2 * (output_offset + nbr_frames) ≤ length out.old)
+    }
+    ensures {
+        (length combined.new ≡ sinc_len + 1)
+        × (length out.new ≡ length out.old)
+    }
+{
+    rubato_opt::opt_sinc_cubic_2ch_block_f64(
+        sincs, sinc_len, wave0, wave1, bases, subs, shifts, weights, combined, out, output_offset,
+        nbr_frames,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_sinc_cubic_1ch_block_f32_opt(
+    sincs: &[f32],
+    sinc_len: usize,
+    wave: &[f32],
+    bases: &[usize],
+    subs: &[usize],
+    fracs: &[f32],
+    out: &mut [f32],
+    output_offset: usize,
+    nbr_frames: usize,
+)
+    requires {
+        (8 ≤ sinc_len)
+        × (sinc_len % 8 ≡ 0)
+        × (sinc_len ≤ length sincs.now)
+        × (sinc_len + 1 ≤ length wave.now)
+        × (nbr_frames ≤ 100000000)
+        × (output_offset ≤ 100000000)
+        × (length bases.now ≡ 4 * nbr_frames)
+        × (length subs.now ≡ 4 * nbr_frames)
+        × (length fracs.now ≡ nbr_frames)
+        × (output_offset + nbr_frames ≤ length out.old)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    rubato_opt::opt_sinc_cubic_1ch_block_f32(
+        sincs, sinc_len, wave, bases, subs, fracs, out, output_offset, nbr_frames,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_sinc_cubic_1ch_block_f64_opt(
+    sincs: &[f64],
+    sinc_len: usize,
+    wave: &[f64],
+    bases: &[usize],
+    subs: &[usize],
+    fracs: &[f64],
+    out: &mut [f64],
+    output_offset: usize,
+    nbr_frames: usize,
+)
+    requires {
+        (8 ≤ sinc_len)
+        × (sinc_len % 8 ≡ 0)
+        × (sinc_len ≤ length sincs.now)
+        × (sinc_len + 1 ≤ length wave.now)
+        × (nbr_frames ≤ 100000000)
+        × (output_offset ≤ 100000000)
+        × (length bases.now ≡ 4 * nbr_frames)
+        × (length subs.now ≡ 4 * nbr_frames)
+        × (length fracs.now ≡ nbr_frames)
+        × (output_offset + nbr_frames ≤ length out.old)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    rubato_opt::opt_sinc_cubic_1ch_block_f64(
+        sincs, sinc_len, wave, bases, subs, fracs, out, output_offset, nbr_frames,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_sinc_linear_2ch_block_f64_opt(
+    sincs: &[f64],
+    sinc_len: usize,
+    wave0: &[f64],
+    wave1: &[f64],
+    bases: &[usize],
+    subs: &[usize],
+    fracs: &[f64],
+    out: &mut [f64],
+    output_offset: usize,
+    nbr_frames: usize,
+)
+    requires {
+        (8 ≤ sinc_len)
+        × (sinc_len % 8 ≡ 0)
+        × (sinc_len ≤ length sincs.now)
+        × (sinc_len + 1 ≤ length wave0.now)
+        × (length wave1.now ≡ length wave0.now)
+        × (nbr_frames ≤ 100000000)
+        × (output_offset ≤ 100000000)
+        × (length bases.now ≡ 2 * nbr_frames)
+        × (length subs.now ≡ 2 * nbr_frames)
+        × (length fracs.now ≡ nbr_frames)
+        × (2 * (output_offset + nbr_frames) ≤ length out.old)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    rubato_opt::opt_sinc_linear_2ch_block_f64(
+        sincs, sinc_len, wave0, wave1, bases, subs, fracs, out, output_offset, nbr_frames,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_poly_cubic_2ch_block_f64_opt(
+    wave0: &[f64],
+    wave1: &[f64],
+    starts: &[usize],
+    fracs: &[f64],
+    out: &mut [f64],
+    output_offset: usize,
+    nbr_frames: usize,
+)
+    requires {
+        (4 ≤ length wave0.now)
+        × (length wave1.now ≡ length wave0.now)
+        × (nbr_frames ≤ 100000000)
+        × (output_offset ≤ 100000000)
+        × (length starts.now ≡ nbr_frames)
+        × (length fracs.now ≡ nbr_frames)
+        × (2 * (output_offset + nbr_frames) ≤ length out.old)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    rubato_opt::opt_poly_cubic_2ch_block_f64(
+        wave0, wave1, starts, fracs, out, output_offset, nbr_frames,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_poly_cubic_2ch_block_f32_opt(
+    wave0: &[f32],
+    wave1: &[f32],
+    starts: &[usize],
+    fracs: &[f32],
+    out: &mut [f32],
+    output_offset: usize,
+    nbr_frames: usize,
+)
+    requires {
+        (4 ≤ length wave0.now)
+        × (length wave1.now ≡ length wave0.now)
+        × (nbr_frames ≤ 100000000)
+        × (output_offset ≤ 100000000)
+        × (length starts.now ≡ nbr_frames)
+        × (length fracs.now ≡ nbr_frames)
+        × (2 * (output_offset + nbr_frames) ≤ length out.old)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    rubato_opt::opt_poly_cubic_2ch_block_f32(
+        wave0, wave1, starts, fracs, out, output_offset, nbr_frames,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_poly_cubic_1ch_block_f64_opt(
+    wave: &[f64],
+    starts: &[usize],
+    fracs: &[f64],
+    out: &mut [f64],
+    output_offset: usize,
+    nbr_frames: usize,
+)
+    requires {
+        (4 ≤ length wave.now)
+        × (nbr_frames ≤ 100000000)
+        × (output_offset ≤ 100000000)
+        × (length starts.now ≡ nbr_frames)
+        × (length fracs.now ≡ nbr_frames)
+        × (output_offset + nbr_frames ≤ length out.old)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    rubato_opt::opt_poly_cubic_1ch_block_f64(wave, starts, fracs, out, output_offset, nbr_frames);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_poly_quintic_1ch_block_f64_opt(
+    wave: &[f64],
+    starts: &[usize],
+    fracs: &[f64],
+    out: &mut [f64],
+    output_offset: usize,
+    nbr_frames: usize,
+)
+    requires {
+        (6 ≤ length wave.now)
+        × (nbr_frames ≤ 100000000)
+        × (output_offset ≤ 100000000)
+        × (length starts.now ≡ nbr_frames)
+        × (length fracs.now ≡ nbr_frames)
+        × (output_offset + nbr_frames ≤ length out.old)
+    }
+    ensures { length out.new ≡ length out.old }
+{
+    rubato_opt::opt_poly_quintic_1ch_block_f64(wave, starts, fracs, out, output_offset, nbr_frames);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_fft_spec_mul_f64_opt(
+    in_re: &[f64],
+    in_im: &[f64],
+    flt_re: &[f64],
+    flt_im: &[f64],
+    out_re: &mut [f64],
+    out_im: &mut [f64],
+    new_len: usize,
+)
+    requires {
+        (new_len ≤ length in_re.now)
+        × (new_len ≤ length in_im.now)
+        × (new_len ≤ length flt_re.now)
+        × (new_len ≤ length flt_im.now)
+        × (new_len ≤ length out_re.old)
+        × (length out_im.old ≡ length out_re.old)
+    }
+    ensures {
+        (length out_re.new ≡ length out_re.old)
+        × (length out_im.new ≡ length out_im.old)
+    }
+{
+    rubato_opt::opt_fft_spec_mul_f64(in_re, in_im, flt_re, flt_im, out_re, out_im, new_len);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_fft_spec_mul_f32_opt(
+    in_re: &[f32],
+    in_im: &[f32],
+    flt_re: &[f32],
+    flt_im: &[f32],
+    out_re: &mut [f32],
+    out_im: &mut [f32],
+    new_len: usize,
+)
+    requires {
+        (new_len ≤ length in_re.now)
+        × (new_len ≤ length in_im.now)
+        × (new_len ≤ length flt_re.now)
+        × (new_len ≤ length flt_im.now)
+        × (new_len ≤ length out_re.old)
+        × (length out_im.old ≡ length out_re.old)
+    }
+    ensures {
+        (length out_re.new ≡ length out_re.old)
+        × (length out_im.new ≡ length out_im.old)
+    }
+{
+    rubato_opt::opt_fft_spec_mul_f32(in_re, in_im, flt_re, flt_im, out_re, out_im, new_len);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_fft_ola_f64_opt(
+    output_buf: &[f64],
+    overlap: &mut [f64],
+    wave_out: &mut [f64],
+    n_out: usize,
+)
+    requires {
+        (n_out ≤ 100000000)
+        × (2 * n_out ≤ length output_buf.now)
+        × (n_out ≤ length overlap.old)
+        × (n_out ≤ length wave_out.old)
+    }
+    ensures {
+        (length overlap.new ≡ length overlap.old)
+        × (length wave_out.new ≡ length wave_out.old)
+    }
+{
+    rubato_opt::opt_fft_ola_f64(output_buf, overlap, wave_out, n_out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_fft_ola_f32_opt(
+    output_buf: &[f32],
+    overlap: &mut [f32],
+    wave_out: &mut [f32],
+    n_out: usize,
+)
+    requires {
+        (n_out ≤ 100000000)
+        × (2 * n_out ≤ length output_buf.now)
+        × (n_out ≤ length overlap.old)
+        × (n_out ≤ length wave_out.old)
+    }
+    ensures {
+        (length overlap.new ≡ length overlap.old)
+        × (length wave_out.new ≡ length wave_out.old)
+    }
+{
+    rubato_opt::opt_fft_ola_f32(output_buf, overlap, wave_out, n_out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_real_fft_fwd_unpack_f64_opt(
+    work_re: &[f64],
+    work_im: &[f64],
+    tw_re: &[f64],
+    tw_im: &[f64],
+    out_re: &mut [f64],
+    out_im: &mut [f64],
+    half: usize,
+)
+    requires {
+        (1 ≤ half)
+        × (half ≤ 100000000)
+        × (half ≤ length work_re.now)
+        × (half ≤ length work_im.now)
+        × (half ≤ length tw_re.now)
+        × (half ≤ length tw_im.now)
+        × (half + 1 ≤ length out_re.old)
+        × (half + 1 ≤ length out_im.old)
+    }
+    ensures {
+        (length out_re.new ≡ length out_re.old)
+        × (length out_im.new ≡ length out_im.old)
+    }
+{
+    rubato_opt::opt_real_fft_fwd_unpack_f64(work_re, work_im, tw_re, tw_im, out_re, out_im, half);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_real_fft_fwd_unpack_f32_opt(
+    work_re: &[f32],
+    work_im: &[f32],
+    tw_re: &[f32],
+    tw_im: &[f32],
+    out_re: &mut [f32],
+    out_im: &mut [f32],
+    half: usize,
+)
+    requires {
+        (1 ≤ half)
+        × (half ≤ 100000000)
+        × (half ≤ length work_re.now)
+        × (half ≤ length work_im.now)
+        × (half ≤ length tw_re.now)
+        × (half ≤ length tw_im.now)
+        × (half + 1 ≤ length out_re.old)
+        × (half + 1 ≤ length out_im.old)
+    }
+    ensures {
+        (length out_re.new ≡ length out_re.old)
+        × (length out_im.new ≡ length out_im.old)
+    }
+{
+    rubato_opt::opt_real_fft_fwd_unpack_f32(work_re, work_im, tw_re, tw_im, out_re, out_im, half);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_real_fft_inv_pack_f64_opt(
+    in_re: &[f64],
+    in_im: &[f64],
+    tw_re: &[f64],
+    tw_im: &[f64],
+    work_re: &mut [f64],
+    work_im: &mut [f64],
+    half: usize,
+)
+    requires {
+        (1 ≤ half)
+        × (half ≤ 100000000)
+        × (half + 1 ≤ length in_re.now)
+        × (half + 1 ≤ length in_im.now)
+        × (half ≤ length tw_re.now)
+        × (half ≤ length tw_im.now)
+        × (half ≤ length work_re.old)
+        × (half ≤ length work_im.old)
+    }
+    ensures {
+        (length work_re.new ≡ length work_re.old)
+        × (length work_im.new ≡ length work_im.old)
+    }
+{
+    rubato_opt::opt_real_fft_inv_pack_f64(in_re, in_im, tw_re, tw_im, work_re, work_im, half);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_real_fft_inv_pack_f32_opt(
+    in_re: &[f32],
+    in_im: &[f32],
+    tw_re: &[f32],
+    tw_im: &[f32],
+    work_re: &mut [f32],
+    work_im: &mut [f32],
+    half: usize,
+)
+    requires {
+        (1 ≤ half)
+        × (half ≤ 100000000)
+        × (half + 1 ≤ length in_re.now)
+        × (half + 1 ≤ length in_im.now)
+        × (half ≤ length tw_re.now)
+        × (half ≤ length tw_im.now)
+        × (half ≤ length work_re.old)
+        × (half ≤ length work_im.old)
+    }
+    ensures {
+        (length work_re.new ≡ length work_re.old)
+        × (length work_im.new ≡ length work_im.old)
+    }
+{
+    rubato_opt::opt_real_fft_inv_pack_f32(in_re, in_im, tw_re, tw_im, work_re, work_im, half);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_cfft_mixed_radix_f64_opt(
+    n: usize,
+    inverse: usize,
+    radices: &[usize],
+    ms: &[usize],
+    tw_offs: &[usize],
+    tw_re: &[f64],
+    tw_im: &[f64],
+    c_consts: &[f64],
+    data_re: &mut [f64],
+    data_im: &mut [f64],
+    scratch_re: &mut [f64],
+    scratch_im: &mut [f64],
+)
+    requires {
+        (n ≤ 1048576)
+        × (n ≤ length data_re.old)
+        × (n ≤ length data_im.old)
+        × (n ≤ length scratch_re.old)
+        × (n ≤ length scratch_im.old)
+        × (length ms.now ≡ length radices.now)
+        × (length tw_offs.now ≡ length radices.now)
+        × (length tw_im.now ≡ length tw_re.now)
+        × (12 ≤ length c_consts.now)
+    }
+    ensures {
+        (length data_re.new ≡ length data_re.old)
+        × (length data_im.new ≡ length data_im.old)
+        × (length scratch_re.new ≡ length scratch_re.old)
+        × (length scratch_im.new ≡ length scratch_im.old)
+    }
+{
+    rubato_opt::opt_cfft_mixed_radix_f64(
+        n, inverse, radices, ms, tw_offs, tw_re, tw_im, c_consts, data_re, data_im, scratch_re,
+        scratch_im,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rubato_rattle_cfft_mixed_radix_f32_opt(
+    n: usize,
+    inverse: usize,
+    radices: &[usize],
+    ms: &[usize],
+    tw_offs: &[usize],
+    tw_re: &[f32],
+    tw_im: &[f32],
+    c_consts: &[f32],
+    data_re: &mut [f32],
+    data_im: &mut [f32],
+    scratch_re: &mut [f32],
+    scratch_im: &mut [f32],
+)
+    requires {
+        (n ≤ 1048576)
+        × (n ≤ length data_re.old)
+        × (n ≤ length data_im.old)
+        × (n ≤ length scratch_re.old)
+        × (n ≤ length scratch_im.old)
+        × (length ms.now ≡ length radices.now)
+        × (length tw_offs.now ≡ length radices.now)
+        × (length tw_im.now ≡ length tw_re.now)
+        × (12 ≤ length c_consts.now)
+    }
+    ensures {
+        (length data_re.new ≡ length data_re.old)
+        × (length data_im.new ≡ length data_im.old)
+        × (length scratch_re.new ≡ length scratch_re.old)
+        × (length scratch_im.new ≡ length scratch_im.old)
+    }
+{
+    rubato_opt::opt_cfft_mixed_radix_f32(
+        n, inverse, radices, ms, tw_offs, tw_re, tw_im, c_consts, data_re, data_im, scratch_re,
+        scratch_im,
+    );
+}

@@ -1,0 +1,457 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.rubato_base.crate.given use
+    all_lt-given,
+    cfft_mixed_radix_f32-given,
+    cfft_mixed_radix_f64-given,
+    fft_ola_f32-given,
+    fft_ola_f64-given,
+    fft_spec_mul_f32-given,
+    fft_spec_mul_f64-given,
+    poly_cubic_1ch_block_f64-given,
+    poly_cubic_2ch_block_f32-given,
+    poly_cubic_2ch_block_f64-given,
+    poly_quintic_1ch_block_f64-given,
+    real_fft_fwd_unpack_f32-given,
+    real_fft_fwd_unpack_f64-given,
+    real_fft_inv_pack_f32-given,
+    real_fft_inv_pack_f64-given,
+    sinc_accum_scaled_f32-given,
+    sinc_accum_scaled_f64-given,
+    sinc_cubic_1ch_block_f32-given,
+    sinc_cubic_1ch_block_f64-given,
+    sinc_cubic_2ch_block_f32-given,
+    sinc_cubic_2ch_block_f64-given,
+    sinc_dot_f32-given,
+    sinc_dot_f64-given,
+    sinc_linear_2ch_block_f64-given,
+    stage_r2_f32-given,
+    stage_r2_f64-given,
+    stage_r3_f32-given,
+    stage_r3_f64-given,
+    stage_r4_f32-given,
+    stage_r4_f64-given,
+    stage_r5_f32-given,
+    stage_r5_f64-given,
+    stage_r7_f32-given,
+    stage_r7_f64-given
+from native.List use get_or, length
+from std.Path use ◌≡◌
+
+abbrev pub all_lt {𝓁} : all_lt-given {𝓁, _}
+all_lt = record {
+  chk = λ now.
+    (now.i ≤ now.n)
+    × ((k : ℕ) → k < now.i → get_or now.xs.now k 0 < now.bound);
+  chk-measure = λ now. now.n - now.i;
+}
+
+abbrev pub sinc_dot_f32 {𝓁} : sinc_dot_f32-given {𝓁, _}
+sinc_dot_f32 = record {
+  blk32 = λ now. now.idx ≤ now.len;
+  blk32-measure = λ now. now.len - now.idx;
+  l32 = λ now. now.j ≤ 8;
+  l32-measure = λ now. 8 - now.j;
+  blk8 = λ now. now.idx ≤ now.len;
+  blk8-measure = λ now. now.len - now.idx;
+  l8 = λ now. now.j ≤ 8;
+  l8-measure = λ now. 8 - now.j;
+}
+
+abbrev pub sinc_dot_f64 {𝓁} : sinc_dot_f64-given {𝓁, _}
+sinc_dot_f64 = record {
+  blk16 = λ now. now.idx ≤ now.len;
+  blk16-measure = λ now. now.len - now.idx;
+  l16 = λ now. now.j ≤ 4;
+  l16-measure = λ now. 4 - now.j;
+  blk4 = λ now. now.idx ≤ now.len;
+  blk4-measure = λ now. now.len - now.idx;
+  l4 = λ now. now.j ≤ 4;
+  l4-measure = λ now. 4 - now.j;
+}
+
+abbrev pub sinc_accum_scaled_f32 {𝓁} : sinc_accum_scaled_f32-given {𝓁, _}
+sinc_accum_scaled_f32 = record {
+  acc = λ now.
+    (now.k ≤ now.len)
+    × (length now.out.old ≡ length now.args.out.old);
+  acc-measure = λ now. now.len - now.k;
+}
+
+abbrev pub sinc_accum_scaled_f64 {𝓁} : sinc_accum_scaled_f64-given {𝓁, _}
+sinc_accum_scaled_f64 = record {
+  acc = λ now.
+    (now.k ≤ now.len)
+    × (length now.out.old ≡ length now.args.out.old);
+  acc-measure = λ now. now.len - now.k;
+}
+
+abbrev pub sinc_cubic_2ch_block_f32 {𝓁} : sinc_cubic_2ch_block_f32-given {𝓁, _}
+sinc_cubic_2ch_block_f32 = record {
+  frm = λ now.
+    (now.f ≤ now.nbr_frames)
+    × (length now.combined.old ≡ now.sinc_len + 1)
+    × (length now.out.old ≡ length now.args.out.old);
+  frm-measure = λ now. now.nbr_frames - now.f;
+  clr = λ now.
+    (now.z ≤ now.sinc_len + 1)
+    × (length now.combined.old ≡ now.sinc_len + 1)
+    × (length now.out.old ≡ length now.args.out.old);
+  clr-measure = λ now. (now.sinc_len + 1) - now.z;
+  comb = λ now.
+    (now.p ≤ 4)
+    × (length now.combined.old ≡ now.sinc_len + 1)
+    × (length now.out.old ≡ length now.args.out.old);
+  comb-measure = λ now. 4 - now.p;
+}
+
+abbrev pub sinc_cubic_2ch_block_f64 {𝓁} : sinc_cubic_2ch_block_f64-given {𝓁, _}
+sinc_cubic_2ch_block_f64 = record {
+  frm = λ now.
+    (now.f ≤ now.nbr_frames)
+    × (length now.combined.old ≡ now.sinc_len + 1)
+    × (length now.out.old ≡ length now.args.out.old);
+  frm-measure = λ now. now.nbr_frames - now.f;
+  clr = λ now.
+    (now.z ≤ now.sinc_len + 1)
+    × (length now.combined.old ≡ now.sinc_len + 1)
+    × (length now.out.old ≡ length now.args.out.old);
+  clr-measure = λ now. (now.sinc_len + 1) - now.z;
+  comb = λ now.
+    (now.p ≤ 4)
+    × (length now.combined.old ≡ now.sinc_len + 1)
+    × (length now.out.old ≡ length now.args.out.old);
+  comb-measure = λ now. 4 - now.p;
+}
+
+abbrev pub sinc_cubic_1ch_block_f32 {𝓁} : sinc_cubic_1ch_block_f32-given {𝓁, _}
+sinc_cubic_1ch_block_f32 = record {
+  frm = λ now.
+    (now.f ≤ now.nbr_frames)
+    × (length now.out.old ≡ length now.args.out.old);
+  frm-measure = λ now. now.nbr_frames - now.f;
+}
+
+abbrev pub sinc_cubic_1ch_block_f64 {𝓁} : sinc_cubic_1ch_block_f64-given {𝓁, _}
+sinc_cubic_1ch_block_f64 = record {
+  frm = λ now.
+    (now.f ≤ now.nbr_frames)
+    × (length now.out.old ≡ length now.args.out.old);
+  frm-measure = λ now. now.nbr_frames - now.f;
+}
+
+abbrev pub sinc_linear_2ch_block_f64 {𝓁} : sinc_linear_2ch_block_f64-given {𝓁, _}
+sinc_linear_2ch_block_f64 = record {
+  frm = λ now.
+    (now.f ≤ now.nbr_frames)
+    × (length now.out.old ≡ length now.args.out.old);
+  frm-measure = λ now. now.nbr_frames - now.f;
+}
+
+abbrev pub poly_cubic_2ch_block_f64 {𝓁} : poly_cubic_2ch_block_f64-given {𝓁, _}
+poly_cubic_2ch_block_f64 = record {
+  frm = λ now.
+    (now.f ≤ now.nbr_frames)
+    × (length now.out.old ≡ length now.args.out.old);
+  frm-measure = λ now. now.nbr_frames - now.f;
+}
+
+abbrev pub poly_cubic_2ch_block_f32 {𝓁} : poly_cubic_2ch_block_f32-given {𝓁, _}
+poly_cubic_2ch_block_f32 = record {
+  frm = λ now.
+    (now.f ≤ now.nbr_frames)
+    × (length now.out.old ≡ length now.args.out.old);
+  frm-measure = λ now. now.nbr_frames - now.f;
+}
+
+abbrev pub poly_cubic_1ch_block_f64 {𝓁} : poly_cubic_1ch_block_f64-given {𝓁, _}
+poly_cubic_1ch_block_f64 = record {
+  frm = λ now.
+    (now.f ≤ now.nbr_frames)
+    × (length now.out.old ≡ length now.args.out.old);
+  frm-measure = λ now. now.nbr_frames - now.f;
+}
+
+abbrev pub poly_quintic_1ch_block_f64 {𝓁} : poly_quintic_1ch_block_f64-given {𝓁, _}
+poly_quintic_1ch_block_f64 = record {
+  frm = λ now.
+    (now.f ≤ now.nbr_frames)
+    × (length now.out.old ≡ length now.args.out.old);
+  frm-measure = λ now. now.nbr_frames - now.f;
+}
+
+abbrev pub fft_spec_mul_f64 {𝓁} : fft_spec_mul_f64-given {𝓁, _}
+fft_spec_mul_f64 = record {
+  mul = λ now.
+    (now.k ≤ now.new_len)
+    × (length now.out_re.old ≡ now.out_len)
+    × (length now.out_im.old ≡ now.out_len);
+  mul-measure = λ now. now.new_len - now.k;
+  zero = λ now.
+    (now.k ≤ now.out_len)
+    × (length now.out_re.old ≡ now.out_len)
+    × (length now.out_im.old ≡ now.out_len);
+  zero-measure = λ now. now.out_len - now.k;
+}
+
+abbrev pub fft_spec_mul_f32 {𝓁} : fft_spec_mul_f32-given {𝓁, _}
+fft_spec_mul_f32 = record {
+  mul = λ now.
+    (now.k ≤ now.new_len)
+    × (length now.out_re.old ≡ now.out_len)
+    × (length now.out_im.old ≡ now.out_len);
+  mul-measure = λ now. now.new_len - now.k;
+  zero = λ now.
+    (now.k ≤ now.out_len)
+    × (length now.out_re.old ≡ now.out_len)
+    × (length now.out_im.old ≡ now.out_len);
+  zero-measure = λ now. now.out_len - now.k;
+}
+
+abbrev pub fft_ola_f64 {𝓁} : fft_ola_f64-given {𝓁, _}
+fft_ola_f64 = record {
+  ola = λ now.
+    (now.n ≤ now.n_out)
+    × (length now.overlap.old ≡ length now.args.overlap.old)
+    × (length now.wave_out.old ≡ length now.args.wave_out.old);
+  ola-measure = λ now. now.n_out - now.n;
+}
+
+abbrev pub fft_ola_f32 {𝓁} : fft_ola_f32-given {𝓁, _}
+fft_ola_f32 = record {
+  ola = λ now.
+    (now.n ≤ now.n_out)
+    × (length now.overlap.old ≡ length now.args.overlap.old)
+    × (length now.wave_out.old ≡ length now.args.wave_out.old);
+  ola-measure = λ now. now.n_out - now.n;
+}
+
+abbrev pub real_fft_fwd_unpack_f64 {𝓁} : real_fft_fwd_unpack_f64-given {𝓁, _}
+real_fft_fwd_unpack_f64 = record {
+  unp = λ now.
+    (1 ≤ now.k)
+    × (now.k ≤ now.half)
+    × (length now.out_re.old ≡ length now.args.out_re.old)
+    × (length now.out_im.old ≡ length now.args.out_im.old);
+  unp-measure = λ now. now.half - now.k;
+}
+
+abbrev pub real_fft_fwd_unpack_f32 {𝓁} : real_fft_fwd_unpack_f32-given {𝓁, _}
+real_fft_fwd_unpack_f32 = record {
+  unp = λ now.
+    (1 ≤ now.k)
+    × (now.k ≤ now.half)
+    × (length now.out_re.old ≡ length now.args.out_re.old)
+    × (length now.out_im.old ≡ length now.args.out_im.old);
+  unp-measure = λ now. now.half - now.k;
+}
+
+abbrev pub real_fft_inv_pack_f64 {𝓁} : real_fft_inv_pack_f64-given {𝓁, _}
+real_fft_inv_pack_f64 = record {
+  pck = λ now.
+    (1 ≤ now.k)
+    × (now.k ≤ now.half)
+    × (length now.work_re.old ≡ length now.args.work_re.old)
+    × (length now.work_im.old ≡ length now.args.work_im.old);
+  pck-measure = λ now. now.half - now.k;
+}
+
+abbrev pub real_fft_inv_pack_f32 {𝓁} : real_fft_inv_pack_f32-given {𝓁, _}
+real_fft_inv_pack_f32 = record {
+  pck = λ now.
+    (1 ≤ now.k)
+    × (now.k ≤ now.half)
+    × (length now.work_re.old ≡ length now.args.work_re.old)
+    × (length now.work_im.old ≡ length now.args.work_im.old);
+  pck-measure = λ now. now.half - now.k;
+}
+
+abbrev pub stage_r2_f64 {𝓁} : stage_r2_f64-given {𝓁, _}
+stage_r2_f64 = record {
+  tl = λ now.
+    (now.i_t ≤ now.qm)
+    × (now.o_t ≤ now.n)
+    × (length now.dst_re.old ≡ length now.args.dst_re.old)
+    × (length now.dst_im.old ≡ length now.args.dst_im.old);
+  tl-measure = λ now. now.qm - now.i_t;
+  kl = λ now.
+    (1 ≤ now.k)
+    × (now.k ≤ now.m)
+    × (length now.dst_re.old ≡ length now.args.dst_re.old)
+    × (length now.dst_im.old ≡ length now.args.dst_im.old);
+  kl-measure = λ now. now.m - now.k;
+}
+
+abbrev pub stage_r4_f64 {𝓁} : stage_r4_f64-given {𝓁, _}
+stage_r4_f64 = record {
+  tl = λ now.
+    (now.i_t ≤ now.qm)
+    × (now.o_t ≤ now.n)
+    × (length now.dst_re.old ≡ length now.args.dst_re.old)
+    × (length now.dst_im.old ≡ length now.args.dst_im.old);
+  tl-measure = λ now. now.qm - now.i_t;
+  kl = λ now.
+    (now.k ≤ now.m)
+    × (length now.dst_re.old ≡ length now.args.dst_re.old)
+    × (length now.dst_im.old ≡ length now.args.dst_im.old);
+  kl-measure = λ now. now.m - now.k;
+}
+
+abbrev pub stage_r3_f64 {𝓁} : stage_r3_f64-given {𝓁, _}
+stage_r3_f64 = record {
+  tl = λ now.
+    (now.i_t ≤ now.qm)
+    × (now.o_t ≤ now.n)
+    × (length now.dst_re.old ≡ length now.args.dst_re.old)
+    × (length now.dst_im.old ≡ length now.args.dst_im.old);
+  tl-measure = λ now. now.qm - now.i_t;
+  kl = λ now.
+    (now.k ≤ now.m)
+    × (length now.dst_re.old ≡ length now.args.dst_re.old)
+    × (length now.dst_im.old ≡ length now.args.dst_im.old);
+  kl-measure = λ now. now.m - now.k;
+}
+
+abbrev pub stage_r5_f64 {𝓁} : stage_r5_f64-given {𝓁, _}
+stage_r5_f64 = record {
+  tl = λ now.
+    (now.i_t ≤ now.qm)
+    × (now.o_t ≤ now.n)
+    × (length now.dst_re.old ≡ length now.args.dst_re.old)
+    × (length now.dst_im.old ≡ length now.args.dst_im.old);
+  tl-measure = λ now. now.qm - now.i_t;
+  kl = λ now.
+    (now.k ≤ now.m)
+    × (length now.dst_re.old ≡ length now.args.dst_re.old)
+    × (length now.dst_im.old ≡ length now.args.dst_im.old);
+  kl-measure = λ now. now.m - now.k;
+}
+
+abbrev pub stage_r7_f64 {𝓁} : stage_r7_f64-given {𝓁, _}
+stage_r7_f64 = record {
+  tl = λ now.
+    (now.i_t ≤ now.qm)
+    × (now.o_t ≤ now.n)
+    × (length now.dst_re.old ≡ length now.args.dst_re.old)
+    × (length now.dst_im.old ≡ length now.args.dst_im.old);
+  tl-measure = λ now. now.qm - now.i_t;
+  kl = λ now.
+    (now.k ≤ now.m)
+    × (length now.dst_re.old ≡ length now.args.dst_re.old)
+    × (length now.dst_im.old ≡ length now.args.dst_im.old);
+  kl-measure = λ now. now.m - now.k;
+}
+
+abbrev pub cfft_mixed_radix_f64 {𝓁} : cfft_mixed_radix_f64-given {𝓁, _}
+cfft_mixed_radix_f64 = record {
+  stg = λ now.
+    (now.st ≤ now.n_stages)
+    × (length now.data_re.old ≡ length now.args.data_re.old)
+    × (length now.data_im.old ≡ length now.args.data_im.old)
+    × (length now.scratch_re.old ≡ length now.args.scratch_re.old)
+    × (length now.scratch_im.old ≡ length now.args.scratch_im.old);
+  stg-measure = λ now. now.n_stages - now.st;
+  cpy = λ now.
+    (now.i ≤ now.n)
+    × (length now.data_re.old ≡ length now.args.data_re.old)
+    × (length now.data_im.old ≡ length now.args.data_im.old)
+    × (length now.scratch_re.old ≡ length now.args.scratch_re.old)
+    × (length now.scratch_im.old ≡ length now.args.scratch_im.old);
+  cpy-measure = λ now. now.n - now.i;
+}
+
+abbrev pub stage_r2_f32 {𝓁} : stage_r2_f32-given {𝓁, _}
+stage_r2_f32 = record {
+  tl = λ now.
+    (now.i_t ≤ now.qm)
+    × (now.o_t ≤ now.n)
+    × (length now.dst_re.old ≡ length now.args.dst_re.old)
+    × (length now.dst_im.old ≡ length now.args.dst_im.old);
+  tl-measure = λ now. now.qm - now.i_t;
+  kl = λ now.
+    (1 ≤ now.k)
+    × (now.k ≤ now.m)
+    × (length now.dst_re.old ≡ length now.args.dst_re.old)
+    × (length now.dst_im.old ≡ length now.args.dst_im.old);
+  kl-measure = λ now. now.m - now.k;
+}
+
+abbrev pub stage_r4_f32 {𝓁} : stage_r4_f32-given {𝓁, _}
+stage_r4_f32 = record {
+  tl = λ now.
+    (now.i_t ≤ now.qm)
+    × (now.o_t ≤ now.n)
+    × (length now.dst_re.old ≡ length now.args.dst_re.old)
+    × (length now.dst_im.old ≡ length now.args.dst_im.old);
+  tl-measure = λ now. now.qm - now.i_t;
+  kl = λ now.
+    (now.k ≤ now.m)
+    × (length now.dst_re.old ≡ length now.args.dst_re.old)
+    × (length now.dst_im.old ≡ length now.args.dst_im.old);
+  kl-measure = λ now. now.m - now.k;
+}
+
+abbrev pub stage_r3_f32 {𝓁} : stage_r3_f32-given {𝓁, _}
+stage_r3_f32 = record {
+  tl = λ now.
+    (now.i_t ≤ now.qm)
+    × (now.o_t ≤ now.n)
+    × (length now.dst_re.old ≡ length now.args.dst_re.old)
+    × (length now.dst_im.old ≡ length now.args.dst_im.old);
+  tl-measure = λ now. now.qm - now.i_t;
+  kl = λ now.
+    (now.k ≤ now.m)
+    × (length now.dst_re.old ≡ length now.args.dst_re.old)
+    × (length now.dst_im.old ≡ length now.args.dst_im.old);
+  kl-measure = λ now. now.m - now.k;
+}
+
+abbrev pub stage_r5_f32 {𝓁} : stage_r5_f32-given {𝓁, _}
+stage_r5_f32 = record {
+  tl = λ now.
+    (now.i_t ≤ now.qm)
+    × (now.o_t ≤ now.n)
+    × (length now.dst_re.old ≡ length now.args.dst_re.old)
+    × (length now.dst_im.old ≡ length now.args.dst_im.old);
+  tl-measure = λ now. now.qm - now.i_t;
+  kl = λ now.
+    (now.k ≤ now.m)
+    × (length now.dst_re.old ≡ length now.args.dst_re.old)
+    × (length now.dst_im.old ≡ length now.args.dst_im.old);
+  kl-measure = λ now. now.m - now.k;
+}
+
+abbrev pub stage_r7_f32 {𝓁} : stage_r7_f32-given {𝓁, _}
+stage_r7_f32 = record {
+  tl = λ now.
+    (now.i_t ≤ now.qm)
+    × (now.o_t ≤ now.n)
+    × (length now.dst_re.old ≡ length now.args.dst_re.old)
+    × (length now.dst_im.old ≡ length now.args.dst_im.old);
+  tl-measure = λ now. now.qm - now.i_t;
+  kl = λ now.
+    (now.k ≤ now.m)
+    × (length now.dst_re.old ≡ length now.args.dst_re.old)
+    × (length now.dst_im.old ≡ length now.args.dst_im.old);
+  kl-measure = λ now. now.m - now.k;
+}
+
+abbrev pub cfft_mixed_radix_f32 {𝓁} : cfft_mixed_radix_f32-given {𝓁, _}
+cfft_mixed_radix_f32 = record {
+  stg = λ now.
+    (now.st ≤ now.n_stages)
+    × (length now.data_re.old ≡ length now.args.data_re.old)
+    × (length now.data_im.old ≡ length now.args.data_im.old)
+    × (length now.scratch_re.old ≡ length now.args.scratch_re.old)
+    × (length now.scratch_im.old ≡ length now.args.scratch_im.old);
+  stg-measure = λ now. now.n_stages - now.st;
+  cpy = λ now.
+    (now.i ≤ now.n)
+    × (length now.data_re.old ≡ length now.args.data_re.old)
+    × (length now.data_im.old ≡ length now.args.data_im.old)
+    × (length now.scratch_re.old ≡ length now.args.scratch_re.old)
+    × (length now.scratch_im.old ≡ length now.args.scratch_im.old);
+  cpy-measure = λ now. now.n - now.i;
+}

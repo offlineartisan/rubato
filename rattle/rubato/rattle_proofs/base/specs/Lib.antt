@@ -1,0 +1,110 @@
+-- Exact rational (ℚ) algebraic specifications for `rubato_base` resampler kernels:
+--   1. Cubic & linear Lagrange interpolation weights (partition of unity & constant exactness)
+--   2. Cubic & quintic polynomial interpolation (exactness on constants & knots)
+--   3. Sinc dot-product bilinearity (justifying combined-sinc vs direct interpolation)
+--   4. Complex spectrum multiply norm multiplicativity & overlap-add conservation
+
+pub from Rattle.dsp_core.specs use cmul_q_im as cmul_im_q, cmul_q_re as cmul_re_q, magsq_q as cnorm_sq_q
+pub from reals.Rational.Rat use ℚ, 𝟘, 𝟙, ◌+◌ as ◌+ℚ◌, ◌-◌ as ◌-ℚ◌, ◌*◌ as ◌*ℚ◌
+
+abbrev pub q2 : ℚ
+q2 = 𝟙 +ℚ 𝟙
+
+abbrev pub q3 : ℚ
+q3 = q2 +ℚ 𝟙
+
+abbrev pub q4 : ℚ
+q4 = q2 +ℚ q2
+
+abbrev pub q5 : ℚ
+q5 = q4 +ℚ 𝟙
+
+abbrev pub q6 : ℚ
+q6 = q3 +ℚ q3
+
+abbrev pub q10 : ℚ
+q10 = q5 +ℚ q5
+
+abbrev pub q20 : ℚ
+q20 = q10 +ℚ q10
+
+abbrev pub q30 : ℚ
+q30 = q20 +ℚ q10
+
+abbrev pub q35 : ℚ
+q35 = q30 +ℚ q5
+
+abbrev pub q40 : ℚ
+q40 = q20 +ℚ q20
+
+abbrev pub q50 : ℚ
+q50 = q40 +ℚ q10
+
+abbrev pub q60 : ℚ
+q60 = q30 +ℚ q30
+
+abbrev pub q70 : ℚ
+q70 = q40 +ℚ q30
+
+abbrev pub q80 : ℚ
+q80 = q40 +ℚ q40
+
+abbrev pub q120 : ℚ
+q120 = q60 +ℚ q60
+
+abbrev pub q150 : ℚ
+q150 = q120 +ℚ q30
+
+-- Scaled-by-6 cubic Lagrange weights (matching rubato `interp_cubic_weights`):
+--   6 * w0(x) = -2x + 3x^2 - x^3
+--   6 * w1(x) = 6 - 3x - 6x^2 + 3x^3
+--   6 * w2(x) = 6x + 3x^2 - 3x^3
+--   6 * w3(x) = -x + x^3
+
+abbrev pub cubic_w0_6 : ℚ → ℚ
+cubic_w0_6 x = (𝟘 -ℚ q2 *ℚ x) +ℚ q3 *ℚ (x *ℚ x) -ℚ x *ℚ x *ℚ x
+
+abbrev pub cubic_w1_6 : ℚ → ℚ
+cubic_w1_6 x = q6 -ℚ q3 *ℚ x -ℚ q6 *ℚ (x *ℚ x) +ℚ q3 *ℚ (x *ℚ x *ℚ x)
+
+abbrev pub cubic_w2_6 : ℚ → ℚ
+cubic_w2_6 x = q6 *ℚ x +ℚ q3 *ℚ (x *ℚ x) -ℚ q3 *ℚ (x *ℚ x *ℚ x)
+
+abbrev pub cubic_w3_6 : ℚ → ℚ
+cubic_w3_6 x = (𝟘 -ℚ x) +ℚ x *ℚ x *ℚ x
+
+-- Scaled-by-6 cubic polynomial evaluator (matching `poly_interp_cubic` / `sinc_interp_cubic`):
+--   6 * P(x) = 6*a0 + x * (6*a1 + x * (6*a2 + x * 6*a3))
+abbrev pub poly_cubic_6 : ℚ → ℚ → ℚ → ℚ → ℚ → ℚ
+poly_cubic_6 x y0 y1 y2 y3 =
+    let a0 = q6 *ℚ y1 in
+    let a1 = (𝟘 -ℚ q2 *ℚ y0) -ℚ q3 *ℚ y1 +ℚ q6 *ℚ y2 -ℚ y3 in
+    let a2 = q3 *ℚ (y0 +ℚ y2) -ℚ q6 *ℚ y1 in
+    let a3 = q3 *ℚ (y1 -ℚ y2) +ℚ (y3 -ℚ y0) in
+    a0 +ℚ x *ℚ (a1 +ℚ x *ℚ (a2 +ℚ x *ℚ a3))
+
+-- Linear Lagrange weights & interpolation:
+abbrev pub lin_w0 : ℚ → ℚ
+lin_w0 x = 𝟙 -ℚ x
+
+abbrev pub lin_w1 : ℚ → ℚ
+lin_w1 x = x
+
+abbrev pub poly_lin_q : ℚ → ℚ → ℚ → ℚ
+poly_lin_q x y0 y1 = y0 +ℚ x *ℚ (y1 -ℚ y0)
+
+-- Scaled-by-120 quintic polynomial evaluator (matching `poly_interp_quintic`):
+abbrev pub poly_quintic_120 : ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → ℚ
+poly_quintic_120 x a b c d e f =
+    let k5 = (𝟘 -ℚ a) +ℚ q5 *ℚ b -ℚ q10 *ℚ c +ℚ q10 *ℚ d -ℚ q5 *ℚ e +ℚ f in
+    let k4 = q5 *ℚ a -ℚ q20 *ℚ b +ℚ q30 *ℚ c -ℚ q20 *ℚ d +ℚ q5 *ℚ e in
+    let k3 = (𝟘 -ℚ q5 *ℚ a) -ℚ q5 *ℚ b +ℚ q50 *ℚ c -ℚ q70 *ℚ d +ℚ q35 *ℚ e -ℚ q5 *ℚ f in
+    let k2 = (𝟘 -ℚ q5 *ℚ a) +ℚ q80 *ℚ b -ℚ q150 *ℚ c +ℚ q80 *ℚ d -ℚ q5 *ℚ e in
+    let k1 = q6 *ℚ a -ℚ q60 *ℚ b -ℚ q40 *ℚ c +ℚ q120 *ℚ d -ℚ q30 *ℚ e +ℚ q4 *ℚ f in
+    let k0 = q120 *ℚ c in
+    k0 +ℚ x *ℚ (k1 +ℚ x *ℚ (k2 +ℚ x *ℚ (k3 +ℚ x *ℚ (k4 +ℚ x *ℚ k5))))
+
+-- 4-tap sinc dot product over ℚ (models inner product linearity):
+abbrev pub dot4_q : ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → ℚ
+dot4_q u0 u1 u2 u3 v0 v1 v2 v3 =
+    u0 *ℚ v0 +ℚ u1 *ℚ v1 +ℚ u2 *ℚ v2 +ℚ u3 *ℚ v3

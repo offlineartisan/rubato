@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "rubato_opt",
+    deps = [
+        "//dsp_core",
+        "//rubato/base:rubato_base",
+        "@rattle//library/std",
+    ],
+    visibility = ["//rubato:__subpackages__"],
+)
+
+rattle_test(
+    name = "rubato_opt_test",
+    size = "small",
+    crate = ":rubato_opt",
+)

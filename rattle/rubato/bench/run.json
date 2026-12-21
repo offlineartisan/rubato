@@ -1,0 +1,112 @@
+{
+  "slug": "rubato",
+  "rounds": 15,
+  "seed": 20261221,
+  "cpu": 0,
+  "summary": {
+    "sinc_cubic_44100_48000_f32_2ch_8192": {
+      "orig_us": 1074.96,
+      "rattle_opt_us": 852.67,
+      "backport_us": 1325.95,
+      "rattle_speedup": 1.2606987462910624,
+      "backport_speedup": 0.810709302764056,
+      "capture_pct": -112.9110621260515
+    },
+    "sinc_cubic_44100_48000_f64_2ch_8192": {
+      "orig_us": 2233.6,
+      "rattle_opt_us": 1298.79,
+      "backport_us": 2267.86,
+      "rattle_speedup": 1.7197545407648658,
+      "backport_speedup": 0.9848932473785859,
+      "capture_pct": -3.6649158652560647
+    },
+    "sinc_linear_44100_48000_f64_2ch_8192": {
+      "orig_us": 1262.04,
+      "rattle_opt_us": 861.39,
+      "backport_us": 1288.97,
+      "rattle_speedup": 1.46512032877094,
+      "backport_speedup": 0.9791073492788815,
+      "capture_pct": -6.721577436665435
+    },
+    "sinc_cubic_44100_48000_f32_2ch_65536": {
+      "orig_us": 10172.99,
+      "rattle_opt_us": 5542.87,
+      "backport_us": 9974.02,
+      "rattle_speedup": 1.8353289902162597,
+      "backport_speedup": 1.0199488270526829,
+      "capture_pct": 4.297296830319718
+    },
+    "sinc_cubic_44100_48000_f64_2ch_65536": {
+      "orig_us": 16722.6,
+      "rattle_opt_us": 9337.08,
+      "backport_us": 17076.42,
+      "rattle_speedup": 1.790988189026976,
+      "backport_speedup": 0.979280200416715,
+      "capture_pct": -4.790725636109573
+    },
+    "fft_both_44100_48000_f64_2ch_8192": {
+      "orig_us": 528.9,
+      "rattle_opt_us": 339.78,
+      "backport_us": 589.45,
+      "rattle_speedup": 1.5565954441108953,
+      "backport_speedup": 0.8972771227415386,
+      "capture_pct": -32.01670896785114
+    },
+    "fft_both_48000_44100_f32_2ch_8192": {
+      "orig_us": 302.46,
+      "rattle_opt_us": 292.22,
+      "backport_us": 455.49,
+      "rattle_speedup": 1.0350420915748406,
+      "backport_speedup": 0.6640321412105644,
+      "capture_pct": -1494.4335937500073
+    },
+    "fft_both_44100_48000_f64_2ch_65536": {
+      "orig_us": 4582.93,
+      "rattle_opt_us": 2475.49,
+      "backport_us": 4286.11,
+      "rattle_speedup": 1.8513223644611776,
+      "backport_speedup": 1.069251605768401,
+      "capture_pct": 14.08438674410662
+    },
+    "poly_cubic_44100_48000_f64_2ch_65536": {
+      "orig_us": 830.89,
+      "rattle_opt_us": 593.15,
+      "backport_us": 893.26,
+      "rattle_speedup": 1.4008092388097446,
+      "backport_speedup": 0.9301771040906343,
+      "capture_pct": -26.23454193656936
+    },
+    "kernel_sinc_dot_f32_256": {
+      "orig_us": 244.07,
+      "rattle_opt_us": 516.09,
+      "backport_us": 227.0,
+      "rattle_speedup": 0.4729213896800945,
+      "backport_speedup": 1.0751982378854625,
+      "capture_pct": -6.275273876920812
+    },
+    "kernel_sinc_dot_f64_256": {
+      "orig_us": 442.35,
+      "rattle_opt_us": 704.26,
+      "backport_us": 413.25,
+      "rattle_speedup": 0.6281060971800188,
+      "backport_speedup": 1.0704174228675136,
+      "capture_pct": -11.110686877171558
+    },
+    "kernel_sinc_accum_f32_256": {
+      "orig_us": 295.95,
+      "rattle_opt_us": 491.24,
+      "backport_us": 260.72,
+      "rattle_speedup": 0.6024550118068561,
+      "backport_speedup": 1.1351258054617979,
+      "capture_pct": -18.039838189359394
+    },
+    "kernel_sinc_accum_f64_256": {
+      "orig_us": 598.74,
+      "rattle_opt_us": 671.18,
+      "backport_us": 433.44,
+      "rattle_speedup": 0.8920706814863376,
+      "backport_speedup": 1.3813676633444076,
+      "capture_pct": -228.18884594146903
+    }
+  }
+}

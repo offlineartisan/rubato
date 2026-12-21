@@ -1,0 +1,85 @@
+-- mechanized Algebraic Theorems over ℚ for `rubato_base`.
+
+pub from Rattle.dsp_core.specs.Lemmas.ComplexAlgebra use cmul_norm_multiplicative_q as fft_spec_mul_norm
+from Rattle.rubato_base.specs use
+    cubic_w0_6, cubic_w1_6, cubic_w2_6, cubic_w3_6, dot4_q, lin_w0, lin_w1, poly_cubic_6,
+    poly_lin_q, poly_quintic_120, q6, q120
+from RattleFloats.Solve.Rat use alike, atom, ring
+from reals.Rational.Rat use ℚ, 𝟘, 𝟙, ◌+◌ as ◌+ℚ◌, ◌-◌ as ◌-ℚ◌, ◌*◌ as ◌*ℚ◌
+from std.Path use ◌≡◌
+
+-- 1. Cubic Lagrange Partition of Unity: w0(x) + w1(x) + w2(x) + w3(x) ≡ 1 (scaled by 6).
+pub cubic_weights_partition_of_unity : (x : ℚ)
+    → cubic_w0_6 x +ℚ cubic_w1_6 x +ℚ cubic_w2_6 x +ℚ cubic_w3_6 x ≡ q6
+cubic_weights_partition_of_unity x = ring (reify atom) unfold alike in tt
+
+-- 2. Cubic Lagrange Weight Form ≡ Horner Polynomial Form (justifies combined-sinc vs direct):
+pub cubic_weights_eq_horner : (x y0 y1 y2 y3 : ℚ)
+    → cubic_w0_6 x *ℚ y0 +ℚ cubic_w1_6 x *ℚ y1 +ℚ cubic_w2_6 x *ℚ y2 +ℚ cubic_w3_6 x *ℚ y3
+      ≡ poly_cubic_6 x y0 y1 y2 y3
+cubic_weights_eq_horner x y0 y1 y2 y3 = ring (reify atom) unfold alike in tt
+
+-- 3. Cubic Exactness on Constant Signals: P(x; c, c, c, c) ≡ c (scaled by 6).
+pub cubic_exact_on_constants : (x c : ℚ)
+    → poly_cubic_6 x c c c c ≡ q6 *ℚ c
+cubic_exact_on_constants x c = ring (reify atom) unfold alike in tt
+
+-- 4. Cubic Exactness at Knots: P(0) ≡ y1 and P(1) ≡ y2 (scaled by 6).
+pub cubic_knot_zero : (y0 y1 y2 y3 : ℚ)
+    → poly_cubic_6 𝟘 y0 y1 y2 y3 ≡ q6 *ℚ y1
+cubic_knot_zero y0 y1 y2 y3 = ring (reify atom) unfold alike in tt
+
+pub cubic_knot_one : (y0 y1 y2 y3 : ℚ)
+    → poly_cubic_6 𝟙 y0 y1 y2 y3 ≡ q6 *ℚ y2
+cubic_knot_one y0 y1 y2 y3 = ring (reify atom) unfold alike in tt
+
+-- 5. Linear Lagrange Partition of Unity & Exactness on Constants and Knots:
+pub linear_partition_of_unity : (x : ℚ)
+    → lin_w0 x +ℚ lin_w1 x ≡ 𝟙
+linear_partition_of_unity x = ring (reify atom) unfold alike in tt
+
+pub linear_weights_eq_interp : (x y0 y1 : ℚ)
+    → lin_w0 x *ℚ y0 +ℚ lin_w1 x *ℚ y1 ≡ poly_lin_q x y0 y1
+linear_weights_eq_interp x y0 y1 = ring (reify atom) unfold alike in tt
+
+pub linear_exact_on_constants : (x c : ℚ)
+    → poly_lin_q x c c ≡ c
+linear_exact_on_constants x c = ring (reify atom) unfold alike in tt
+
+-- 6. Quintic Exactness on Constants & Knots (scaled by 120):
+pub quintic_exact_on_constants : (x c : ℚ)
+    → poly_quintic_120 x c c c c c c ≡ q120 *ℚ c
+quintic_exact_on_constants x c = ring (reify atom) unfold alike in tt
+
+pub quintic_knot_zero : (a b c d e f : ℚ)
+    → poly_quintic_120 𝟘 a b c d e f ≡ q120 *ℚ c
+quintic_knot_zero a b c d e f = ring (reify atom) unfold alike in tt
+
+pub quintic_knot_one : (a b c d e f : ℚ)
+    → poly_quintic_120 𝟙 a b c d e f ≡ q120 *ℚ d
+quintic_knot_one a b c d e f = ring (reify atom) unfold alike in tt
+
+-- 7. Sinc Dot-Product Linearity (combined weighted sinc ≡ weighted sum of sinc dots):
+pub sinc_dot_linear_combine :
+    (w0 w1 s00 s01 s02 s03 s10 s11 s12 s13 x0 x1 x2 x3 : ℚ)
+    → dot4_q
+        (w0 *ℚ s00 +ℚ w1 *ℚ s10)
+        (w0 *ℚ s01 +ℚ w1 *ℚ s11)
+        (w0 *ℚ s02 +ℚ w1 *ℚ s12)
+        (w0 *ℚ s03 +ℚ w1 *ℚ s13)
+        x0 x1 x2 x3
+      ≡ w0 *ℚ dot4_q s00 s01 s02 s03 x0 x1 x2 x3
+        +ℚ w1 *ℚ dot4_q s10 s11 s12 s13 x0 x1 x2 x3
+sinc_dot_linear_combine w0 w1 s00 s01 s02 s03 s10 s11 s12 s13 x0 x1 x2 x3 =
+    ring (reify atom) unfold alike in tt
+
+-- 8. FFT Complex Spectrum Multiply Norm Multiplicativity (Brahmagupta-Fibonacci)
+--    re-exported above from `dsp_core` (`cmul_norm_multiplicative_q as fft_spec_mul_norm`).
+
+-- 9. Overlap-Add Two-Chunk Telescoping Conservation:
+--    Sum of emitted chunk0 + emitted chunk1 + trailing overlap ≡ total sum of both IFFT outputs.
+pub ola_two_chunk_conservation : (prev0 y0_lo y0_hi y1_lo y1_hi : ℚ)
+    → (y0_lo +ℚ prev0) +ℚ (y1_lo +ℚ y0_hi) +ℚ y1_hi
+      ≡ prev0 +ℚ (y0_lo +ℚ y0_hi) +ℚ (y1_lo +ℚ y1_hi)
+ola_two_chunk_conservation prev0 y0_lo y0_hi y1_lo y1_hi =
+    ring (reify atom) unfold alike in tt

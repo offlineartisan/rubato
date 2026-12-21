@@ -1,0 +1,29 @@
+-- Exact IEEE-754 binary32 / binary64 SIMD lane-equivalence specifications for `rubato_opt`.
+
+pub from Rattle.dsp_core.specs use clane_f32, clane_f64, lane_f32, lane_f64
+from RattleIeee.Arithmetic use add, mul, mul_add, sub
+pub from RattleIeee.Float use Float, Format, binary32, binary64, canonical_nan, canonicalize
+
+abbrev pub fma32_spec : Float → Float → Float → Float
+fma32_spec a b c = mul_add binary32 a b c
+
+abbrev pub fma64_spec : Float → Float → Float → Float
+fma64_spec a b c = mul_add binary64 a b c
+
+abbrev pub cmul_re64_spec : Float → Float → Float → Float → Float
+cmul_re64_spec ar ai br bi = sub binary64 (mul binary64 ar br) (mul binary64 ai bi)
+
+abbrev pub cmul_im64_spec : Float → Float → Float → Float → Float
+cmul_im64_spec ar ai br bi = add binary64 (mul binary64 ar bi) (mul binary64 ai br)
+
+abbrev pub cmul_re32_spec : Float → Float → Float → Float → Float
+cmul_re32_spec ar ai br bi = sub binary32 (mul binary32 ar br) (mul binary32 ai bi)
+
+abbrev pub cmul_im32_spec : Float → Float → Float → Float → Float
+cmul_im32_spec ar ai br bi = add binary32 (mul binary32 ar bi) (mul binary32 ai br)
+
+abbrev pub ola_canon64_spec : Float → Float → Float → Float
+ola_canon64_spec ob ov z = add binary64 (add binary64 ob ov) z
+
+abbrev pub ola_canon32_spec : Float → Float → Float → Float
+ola_canon32_spec ob ov z = add binary32 (add binary32 ob ov) z
