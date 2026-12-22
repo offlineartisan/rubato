@@ -1,0 +1,264 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WORK="$DIR/work"
+REPO_ROOT="$(cd "$DIR/../../../.." && pwd)"
+RATTLE_LIB_DIR="$REPO_ROOT/prototypes/bazel-bin/rubato"
+
+if [[ ! -f "$RATTLE_LIB_DIR/librubato_rattle.so" ]]; then
+    echo "ERROR: Missing $RATTLE_LIB_DIR/librubato_rattle.so" >&2
+    exit 1
+fi
+
+"$DIR/fetch"
+python3 "$DIR/patch_rubato.py"
+
+mkdir -p "$WORK/bin"
+
+# Generate tiny Gate R direct rubato v1.0.1 harness in work/gate_r_bench
+mkdir -p "$WORK/gate_r_bench/src"
+cat > "$WORK/gate_r_bench/Cargo.toml" <<'EOF'
+[package]
+name = "gate_r_bench"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rubato = "1.0"
+audioadapter-buffers = "2.0.0"
+
+[profile.release]
+codegen-units = 1
+EOF
+
+cat > "$WORK/gate_r_bench/src/main.rs" <<'EOF'
+use audioadapter_buffers::direct::SequentialSliceOfVecs;
+use rubato::{
+    Async, FixedAsync, PolynomialDegree, Resampler, SincInterpolationParameters,
+    SincInterpolationType, WindowFunction, calculate_cutoff,
+};
+use std::env;
+use std::time::Instant;
+
+fn make_input(frames: usize) -> Vec<Vec<f64>> {
+    let mut ch0 = Vec::with_capacity(frames);
+    let mut ch1 = Vec::with_capacity(frames);
+    for i in 0..frames {
+        let t = i as f64 / 44100.0;
+        let s0 = 0.4 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()
+            + 0.25 * (2.0 * std::f64::consts::PI * 1760.0 * t).sin()
+            + 0.1 * (2.0 * std::f64::consts::PI * 7500.0 * t).cos();
+        let s1 = 0.4 * (2.0 * std::f64::consts::PI * 554.37 * t).sin()
+            + 0.25 * (2.0 * std::f64::consts::PI * 2217.46 * t).sin()
+            + 0.1 * (2.0 * std::f64::consts::PI * 6200.0 * t).cos();
+        ch0.push(s0);
+        ch1.push(s1);
+    }
+    vec![ch0, ch1]
+}
+
+fn run_case(case: &str, total_in_frames: usize) -> (f64, usize, f64) {
+    let chunksize = 1024usize;
+    let channels = 2usize;
+    let (mut resampler, _out_rate): (Box<dyn Resampler<f64>>, usize) = match case {
+        "accurate_44k_96k" => {
+            let params = SincInterpolationParameters {
+                sinc_len: 256,
+                f_cutoff: calculate_cutoff(256, WindowFunction::BlackmanHarris2),
+                oversampling_factor: 256,
+                interpolation: SincInterpolationType::Cubic,
+                window: WindowFunction::BlackmanHarris2,
+            };
+            (
+                Box::new(
+                    Async::<f64>::new_sinc(
+                        96000.0 / 44100.0,
+                        1.1,
+                        &params,
+                        chunksize,
+                        channels,
+                        FixedAsync::Output,
+                    )
+                    .unwrap(),
+                ),
+                96000,
+            )
+        }
+        "accurate_44k_48k" => {
+            let params = SincInterpolationParameters {
+                sinc_len: 256,
+                f_cutoff: calculate_cutoff(256, WindowFunction::BlackmanHarris2),
+                oversampling_factor: 256,
+                interpolation: SincInterpolationType::Cubic,
+                window: WindowFunction::BlackmanHarris2,
+            };
+            (
+                Box::new(
+                    Async::<f64>::new_sinc(
+                        48000.0 / 44100.0,
+                        1.1,
+                        &params,
+                        chunksize,
+                        channels,
+                        FixedAsync::Output,
+                    )
+                    .unwrap(),
+                ),
+                48000,
+            )
+        }
+        "fast_44k_96k" => {
+            let params = SincInterpolationParameters {
+                sinc_len: 128,
+                f_cutoff: calculate_cutoff(128, WindowFunction::Blackman2),
+                oversampling_factor: 1024,
+                interpolation: SincInterpolationType::Linear,
+                window: WindowFunction::Blackman2,
+            };
+            (
+                Box::new(
+                    Async::<f64>::new_sinc(
+                        96000.0 / 44100.0,
+                        1.1,
+                        &params,
+                        chunksize,
+                        channels,
+                        FixedAsync::Output,
+                    )
+                    .unwrap(),
+                ),
+                96000,
+            )
+        }
+        "balanced_44k_96k" => {
+            let params = SincInterpolationParameters {
+                sinc_len: 192,
+                f_cutoff: calculate_cutoff(192, WindowFunction::BlackmanHarris2),
+                oversampling_factor: 512,
+                interpolation: SincInterpolationType::Quadratic,
+                window: WindowFunction::BlackmanHarris2,
+            };
+            (
+                Box::new(
+                    Async::<f64>::new_sinc(
+                        96000.0 / 44100.0,
+                        1.1,
+                        &params,
+                        chunksize,
+                        channels,
+                        FixedAsync::Output,
+                    )
+                    .unwrap(),
+                ),
+                96000,
+            )
+        }
+        "poly_cubic_44k_96k" => (
+            Box::new(
+                Async::<f64>::new_poly(
+                    96000.0 / 44100.0,
+                    1.1,
+                    PolynomialDegree::Cubic,
+                    chunksize,
+                    channels,
+                    FixedAsync::Output,
+                )
+                .unwrap(),
+            ),
+            96000,
+        ),
+        _ => panic!("unknown case: {case}"),
+    };
+
+    let input = make_input(total_in_frames);
+    let max_in = resampler.input_frames_max();
+    let mut in_buf = vec![vec![0.0f64; max_in]; channels];
+    let mut out_buf = vec![vec![0.0f64; chunksize]; channels];
+
+    // Warmup 1 pass
+    let mut pos = 0usize;
+    let mut out_frames_total = 0usize;
+    let mut checksum = 0.0f64;
+    let t0 = Instant::now();
+    while pos < total_in_frames {
+        let need = resampler.input_frames_next();
+        if pos + need > total_in_frames {
+            break;
+        }
+        in_buf[0][..need].copy_from_slice(&input[0][pos..pos + need]);
+        in_buf[1][..need].copy_from_slice(&input[1][pos..pos + need]);
+        let adapter_in = SequentialSliceOfVecs::new(&in_buf, channels, need).unwrap();
+        let mut adapter_out = SequentialSliceOfVecs::new_mut(&mut out_buf, channels, chunksize).unwrap();
+        let (nbr_in, nbr_out) = resampler
+            .process_into_buffer(&adapter_in, &mut adapter_out, None)
+            .unwrap();
+        pos += nbr_in;
+        out_frames_total += nbr_out;
+        checksum += out_buf[0][nbr_out - 1] + out_buf[1][nbr_out - 1];
+    }
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    (elapsed_ms, out_frames_total, checksum)
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let case = &args[1];
+    let frames: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(44100 * 30);
+    let (ms, out_frames, checksum) = run_case(case, frames);
+    println!("{{\"case\":\"{case}\",\"elapsed_ms\":{ms:.6},\"out_frames\":{out_frames},\"checksum\":{checksum:.12e}}}");
+}
+EOF
+
+build_arm() {
+    local arm="$1"
+    local rubato_path="$WORK/rubato-$arm"
+    local target_dir="$WORK/target-$arm"
+    local gate_r_target="$WORK/target-gate-r-$arm"
+    local extra_rustflags=""
+    if [[ "$arm" == "rattle" ]]; then
+        extra_rustflags="-C link-arg=-Wl,-rpath,$RATTLE_LIB_DIR"
+    fi
+
+    echo "[build] Building unmodified CamillaDSP ($arm) -> $WORK/bin/camilladsp-$arm"
+    RUBATO_RATTLE_LIB_DIR="$RATTLE_LIB_DIR" \
+    RUSTFLAGS="$extra_rustflags" \
+    cargo build \
+        --manifest-path "$WORK/camilladsp/Cargo.toml" \
+        --release \
+        --target-dir "$target_dir" \
+        --config "patch.crates-io.rubato.path=\"$rubato_path\""
+
+    cp "$target_dir/release/camilladsp" "$WORK/bin/camilladsp-$arm"
+
+    if [[ "$arm" != "profile" ]]; then
+        echo "[build] Building Gate R direct rubato bench ($arm) -> $WORK/bin/gate_r_bench-$arm"
+        RUBATO_RATTLE_LIB_DIR="$RATTLE_LIB_DIR" \
+        RUSTFLAGS="$extra_rustflags" \
+        cargo build \
+            --manifest-path "$WORK/gate_r_bench/Cargo.toml" \
+            --release \
+            --target-dir "$gate_r_target" \
+            --config "patch.crates-io.rubato.path=\"$rubato_path\""
+        cp "$gate_r_target/release/gate_r_bench" "$WORK/bin/gate_r_bench-$arm"
+    fi
+}
+
+for arm in stock rattle backport profile; do
+    build_arm "$arm"
+done
+
+echo "[build] Verifying CamillaDSP tree cleanliness:"
+git -C "$WORK/camilladsp" status --short
+
+echo "[build] Verifying dynamic library linkage (camilladsp-rattle):"
+ldd "$WORK/bin/camilladsp-rattle" | grep -E "rubato|not found" || true
+
+echo "[build] Verifying zero Rattle dependency on stock & backport:"
+for arm in stock backport profile; do
+    if ldd "$WORK/bin/camilladsp-$arm" | grep -q "rubato_rattle"; then
+        echo "ERROR: camilladsp-$arm unexpectedly links librubato_rattle.so!" >&2
+        exit 1
+    fi
+done
+echo "[build] All 4 CamillaDSP arms and 3 Gate R binaries built and verified."

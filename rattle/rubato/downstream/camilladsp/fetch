@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WORK="$DIR/work"
+mkdir -p "$WORK"
+
+CAMILLADSP_URL="https://github.com/HEnquist/camilladsp.git"
+CAMILLADSP_COMMIT="05e9cfcdf43c0dfe078ed3feb8af4c8bd701fd74"
+
+RUBATO_URL="https://github.com/HEnquist/rubato.git"
+RUBATO_TAG="v1.0.1"
+RUBATO_COMMIT="f1207d1c6e735c2b4164161ecaf0e04512d08a91"
+
+if [[ ! -d "$WORK/camilladsp/.git" ]]; then
+    echo "[fetch] Cloning CamillaDSP ($CAMILLADSP_COMMIT)..."
+    git clone --no-checkout "$CAMILLADSP_URL" "$WORK/camilladsp"
+    git -C "$WORK/camilladsp" fetch --depth 1 origin "$CAMILLADSP_COMMIT"
+    git -C "$WORK/camilladsp" checkout "$CAMILLADSP_COMMIT"
+else
+    CURRENT="$(git -C "$WORK/camilladsp" rev-parse HEAD)"
+    if [[ "$CURRENT" != "$CAMILLADSP_COMMIT" ]]; then
+        echo "[fetch] Resetting CamillaDSP to pinned commit $CAMILLADSP_COMMIT..."
+        git -C "$WORK/camilladsp" fetch --depth 1 origin "$CAMILLADSP_COMMIT"
+        git -C "$WORK/camilladsp" checkout "$CAMILLADSP_COMMIT"
+    fi
+fi
+
+if [[ ! -d "$WORK/rubato-stock/.git" ]]; then
+    echo "[fetch] Cloning rubato $RUBATO_TAG ($RUBATO_COMMIT)..."
+    git clone --depth 1 --branch "$RUBATO_TAG" "$RUBATO_URL" "$WORK/rubato-stock"
+else
+    CURRENT="$(git -C "$WORK/rubato-stock" rev-parse HEAD)"
+    if [[ "$CURRENT" != "$RUBATO_COMMIT" ]]; then
+        echo "[fetch] Resetting rubato-stock to pinned commit $RUBATO_COMMIT..."
+        git -C "$WORK/rubato-stock" fetch --depth 1 origin "$RUBATO_COMMIT"
+        git -C "$WORK/rubato-stock" checkout "$RUBATO_COMMIT"
+    fi
+fi
+
+echo "[fetch] CamillaDSP: $(git -C "$WORK/camilladsp" rev-parse HEAD) (clean: $(git -C "$WORK/camilladsp" status --porcelain | wc -l) dirty files)"
+echo "[fetch] rubato:     $(git -C "$WORK/rubato-stock" rev-parse HEAD)"
